@@ -23,7 +23,7 @@ What carries over:
 
 | MediaMonkey | Navidrome |
 |---|---|
-| Static playlists | `.m3u8` files |
+| Static playlists + playlist folders | `.m3u8` files; folders live in the name (`Recently Added/2019/11 - November Tracks`), apps split on `/` |
 | Monthly "New Tracks" auto-playlists | frozen `.m3u8` (Navidrome only knows when *it* saw a file) |
 | Top 50 / Last 50 / Recently Added / genre auto-playlists | smart playlists (`.nsp`) |
 | Ratings 0–100 | 1–5 stars (half stars round) |

@@ -25,6 +25,7 @@ MUSIC = Path(os.environ.get("MUSIC_DIR", "/mnt/storage/Music"))
 PLAYLIST_DIR = MUSIC / "Playlists" / "MediaMonkey"  # must match ND_PLAYLISTSPATH in ~/docker/docker-compose.yml
 ND_DB = os.environ.get("ND_DB", str(Path.home() / "docker/navidrome/navidrome.db"))
 ND_URL = os.environ.get("NAVIDROME_URL", "http://localhost:4533")
+FOLDER_SEP = "/"
 OLE_EPOCH = datetime(1899, 12, 30, tzinfo=timezone.utc)
 
 # MM auto-playlists whose rules are "living" (relative to today, or by genre) become Navidrome smart
@@ -128,13 +129,15 @@ def cmd_playlists():
         while pid in pls:
             names.append(" ".join(pls[pid]["PlaylistName"].split()))  # also folds MM's non-breaking spaces
             pid = pls[pid]["ParentPlaylist"]
-        return " - ".join(reversed(names))
+        return list(reversed(names))
 
     PLAYLIST_DIR.mkdir(parents=True, exist_ok=True)
     used, report = set(), []
     for pid, pl in sorted(pls.items()):
-        name = full_name(pid)
-        fname = re.sub(r'[<>:"/\\|?*]', "_", name)
+        parts = full_name(pid)
+        # Folders live in the playlist name ("Recently Added/2019/11 - November Tracks"); the apps split on "/".
+        name = FOLDER_SEP.join(x.replace(FOLDER_SEP, "\u2215") for x in parts)
+        fname = re.sub(r'[<>:"/\\|?*]', "_", " - ".join(parts))
         if fname.lower() in used:
             fname += f" ({pid})"
         if pl["IsAutoPlaylist"] and pl["PlaylistName"] in SMART:
