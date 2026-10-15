@@ -32,6 +32,7 @@ struct KeyChip: View {
 
 struct Hero<Actions: View>: View {
     var cover: String?
+    var image: String? = nil
     var kicker: String
     var crumbs: String? = nil
     var title: String
@@ -42,7 +43,7 @@ struct Hero<Actions: View>: View {
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 28) {
-            Artwork(id: cover, size: 600, corner: round ? 999 : 4).frame(width: 190, height: 190)
+            Artwork(id: cover, url: image.flatMap(URL.init(string:)), size: 600, corner: round ? 999 : 4).frame(width: 190, height: 190)
                 .shadow(color: .black.opacity(0.5), radius: 24, y: 14)
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
@@ -114,15 +115,18 @@ struct TrackTable: View {
     let songs: [Song]
     var kind = "songs"
     var hidden: Set<String> = []
+    /// Replaces the library player (Spotify tracks): double-click calls this, and the menu only offers "Play from here".
+    var onPlay: (([Song], Int) -> Void)? = nil
     @Environment(\.navigate) private var navigate
     @State private var sort: [KeyPathComparator<Row>] = []
     @State private var selection = Set<Int>()
     @State private var columns = TableColumnCustomization<Row>()
     private var player = Player.shared
 
-    init(songs: [Song], kind: String = "songs", hidden: Set<String> = []) {
-        self.songs = songs; self.kind = kind; self.hidden = hidden
+    init(songs: [Song], kind: String = "songs", hidden: Set<String> = [], onPlay: (([Song], Int) -> Void)? = nil) {
+        self.songs = songs; self.kind = kind; self.hidden = hidden; self.onPlay = onPlay
     }
+    private func play(_ list: [Song], _ i: Int) { onPlay.map { $0(list, i) } ?? player.play(list, from: i) }
 
     var body: some View {
         let rows = songs.enumerated().map { Row(id: $0.offset, song: $0.element) }
@@ -138,8 +142,10 @@ struct TrackTable: View {
         .contextMenu(forSelectionType: Int.self) { ids in
             let list = sorted.map(\.song)
             let picked = sorted.filter { ids.contains($0.id) }.map(\.song)
-            if let first = sorted.firstIndex(where: { ids.contains($0.id) }) {
-                Button("Play from here") { player.play(list, from: first) }
+            if let first = sorted.firstIndex(where: { ids.contains($0.id) }), onPlay != nil {
+                Button("Play from here") { play(list, first) }
+            } else if let first = sorted.firstIndex(where: { ids.contains($0.id) }) {
+                Button("Play from here") { play(list, first) }
                 Button("Play next") { player.playNext(picked) }
                 Button("Add to queue") { player.enqueue(picked) }
                 if picked.count == 1, let s = picked.first {
@@ -151,7 +157,7 @@ struct TrackTable: View {
                 }
             }
         } primaryAction: { ids in
-            if let i = sorted.firstIndex(where: { ids.contains($0.id) }) { player.play(sorted.map(\.song), from: i) }
+            if let i = sorted.firstIndex(where: { ids.contains($0.id) }) { play(sorted.map(\.song), i) }
         }
         .onAppear {
             if let d = UserDefaults.standard.data(forKey: "columns.\(kind)"), let c = try? JSONDecoder().decode(TableColumnCustomization<Row>.self, from: d) { columns = c }
@@ -161,7 +167,7 @@ struct TrackTable: View {
     }
 
     // Split into groups: one 11-column builder is too much for the type checker.
-    private var now: String? { player.current?.id }
+    private var now: String? { Zones.shared.remote.map { $0.now?.id } ?? player.current?.id }
 
     @TableColumnBuilder<Row, KeyPathComparator<Row>>
     private var namesColumns: some TableColumnContent<Row, KeyPathComparator<Row>> {
@@ -495,6 +501,53 @@ struct PlaylistPage: View {
         }
         .background(Color.bg)
         .task(id: id) { playlist = try? await API.playlist(id) }
+        .onChange(of: Player.shared.current?.id) { _, now in
+            if let p = playlist, let now, p.entry?.contains(where: { $0.id == now }) == true { Recents.note(Recent(spotify: false, id: p.id, name: p.leaf)) }
+        }
+    }
+}
+
+// ---- spotify ------------------------------------------------------------------------------------
+struct SpotifyPage: View {
+    let id: String
+    @State private var playlist: SpPlaylist?
+    @State private var error: String?
+    @State private var q = ""
+    private var zones = Zones.shared
+    var body: some View {
+        VStack(spacing: 0) {
+            if let p = playlist {
+                let songs = filterSongs(p.tracks ?? [], q)
+                let total = (p.tracks ?? []).reduce(0) { $0 + ($1.duration ?? 0) }
+                Hero(cover: nil, image: p.image ?? p.tracks?.first?.image, kicker: "Spotify", crumbs: p.owner.map { "by \($0)" }, title: p.name,
+                     meta: "\(p.tracks?.count ?? 0) tracks · \(fmtLong(total))" + (zones.remote.map { " · plays on \($0.name)" } ?? "")) {
+                    Button { play(songs, 0) } label: {
+                        Label("Play", systemImage: "play.fill").font(.body.weight(.semibold)).padding(.horizontal, 16).padding(.vertical, 7)
+                            .background(Capsule().fill(Color.amber)).foregroundStyle(Color.amberInk)
+                    }.buttonStyle(.plain).disabled(songs.isEmpty)
+                    Button("Shuffle") { play(songs.shuffled(), 0) }.controlSize(.large)
+                    if (p.tracks?.count ?? 0) > 12 { FilterField(text: $q, prompt: "Filter this playlist").frame(width: 240) }
+                }
+                if let note = error ?? (zones.remote == nil ? "Spotify plays on a speaker or a Spotify app. Pick one with the speaker menu at the bottom right." : nil) {
+                    Text(note).font(.callout).foregroundStyle(Color.text3).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 32).padding(.bottom, 10)
+                }
+                TrackTable(songs: songs, kind: "spotify", hidden: ["genre", "year", "bpm", "key", "rating", "plays"], onPlay: play)
+            } else if let error { Text(error).foregroundStyle(Color.text3).frame(maxWidth: .infinity, maxHeight: .infinity) }
+            else { Loading() }
+        }
+        .background(Color.bg)
+        .task(id: id) {
+            playlist = nil; error = nil
+            do { playlist = try await API.hub(id == "liked" ? "/spotify/liked" : "/spotify/playlist/\(id)") }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+    private func play(_ list: [Song], _ i: Int) {
+        error = nil
+        do {
+            try zones.playSpotify(uris: list.map(\.id), from: i)
+            if let p = playlist, id != "liked" { Recents.note(Recent(spotify: true, id: p.id, name: p.name, uri: p.uri ?? "spotify:playlist:\(p.id)")) }
+        } catch { self.error = error.localizedDescription }
     }
 }
 

@@ -3,7 +3,8 @@ import CryptoKit
 
 // Navidrome over the Subsonic API — the same server and conventions as web/src/api.ts.
 
-struct Song: Decodable, Identifiable, Hashable {
+/// A library track, or a Spotify track (id = spotify URI, image = art URL, no library fields).
+struct Song: Codable, Identifiable, Hashable {
     let id: String
     var title: String
     var artist: String?
@@ -23,6 +24,9 @@ struct Song: Decodable, Identifiable, Hashable {
     var coverArt: String?
     var bitRate: Int?
     var suffix: String?
+    var samplingRate: Int?
+    var bitDepth: Int?
+    var image: String?
 
     /// Mixed In Key writes the Camelot key ("8A", "11B - Energy 6") into the comment tag.
     var key: String? {
@@ -42,6 +46,82 @@ struct Song: Decodable, Identifiable, Hashable {
     var sPlays: Int { playCount ?? 0 }
     var sTime: Int { duration ?? 0 }
     var sTrack: Int { (discNumber ?? 1) * 1000 + (track ?? 0) }
+
+    // Same rules as hub/hub.py and web/src/api.ts.
+    /// m4a is AAC (lossy, ~256 kbps) or ALAC (lossless, 1000+ kbps); Navidrome doesn't expose the codec.
+    var lossless: Bool {
+        let s = suffix?.lowercased() ?? ""
+        return ["flac", "wav", "aif", "aiff"].contains(s) || (["m4a", "alac"].contains(s) && (bitRate ?? 0) > 500)
+    }
+    var sourceLabel: String {
+        let s = (suffix ?? "?").uppercased()
+        if lossless, let d = bitDepth, d > 0, let r = samplingRate, r > 0 { return "\(s) \(d)-bit / \((Double(r) / 1000).formatted()) kHz" }
+        return bitRate.map { "\(s) \($0) kbps" } ?? s
+    }
+}
+
+/// The signal path: the file, what happened to it on the way, where it came out.
+struct Quality: Decodable, Equatable {
+    var source: String
+    var stream: String
+    var lossless: Bool
+    var untouched: Bool
+    var output: String?
+    var lossyOutput: Bool? = nil   // e.g. Bluetooth re-encodes to AAC
+    enum Grade { case pure, lossless, lossy, degraded }
+    var grade: Grade {
+        if lossyOutput == true { return .degraded }
+        return lossless ? (untouched ? .pure : .lossless) : (untouched ? .lossy : .degraded)
+    }
+    var why: String {
+        switch grade {
+        case .pure: "Bit-perfect: the original lossless file, untouched."
+        case .lossless: "Lossless all the way, but changed on the way."
+        case .lossy: "Original file, but the file itself is lossy."
+        case .degraded: lossyOutput == true ? "Bluetooth re-encodes the audio (lossy) before it reaches your ears." : "Converted to a lossy format on the way."
+        }
+    }
+}
+
+/// A speaker crate-hub runs (Google Cast) or a Spotify Connect device.
+struct Zone: Decodable, Identifiable, Equatable {
+    let id: String
+    var name: String
+    var kind: String
+    var model: String?
+    var volume: Double?
+    var spotifyId: String?
+    var source: String?
+    var playing: Bool
+    var time: Double
+    var duration: Double
+    var now: Song?
+    var queue: [Song]?
+    var index: Int?
+    var quality: Quality?
+}
+struct ZoneList: Decodable { var zones: [Zone]; var spotify: Bool }
+
+struct SpPlaylist: Decodable, Identifiable, Hashable {
+    let id: String
+    var uri: String?
+    var name: String
+    var image: String?
+    var count: Int?
+    var owner: String?
+    var tracks: [Song]?
+}
+
+/// Every hub command body; nil fields are left out.
+struct Cmd: Encodable {
+    struct Spotify: Encodable { var context: String?; var uris: [String]?; var offset: Int? }
+    var songs: [Song]?
+    var start: Int?
+    var next: Bool?
+    var index: Int?
+    var t: Double?
+    var v: Double?
+    var spotify: Spotify?
 }
 
 struct Album: Decodable, Identifiable, Hashable {
@@ -153,7 +233,8 @@ enum API {
         return r
     }
 
-    static func stream(_ id: String) -> URL? { url("stream", ["id": id]) }
+    /// AVPlayer plays every format in the library, so always ask for the untouched file.
+    static func stream(_ id: String) -> URL? { url("stream", ["id": id, "format": "raw"]) }
     static func cover(_ id: String?, size: Int = 300) -> URL? { id.flatMap { url("getCoverArt", ["id": $0, "size": String(size)]) } }
 
     static func allSongs() async throws -> [Song] {
@@ -188,6 +269,30 @@ enum API {
     }
     static func setRating(_ id: String, _ rating: Int) async throws { _ = try await call("setRating", ["id": id, "rating": String(rating)]) }
     static func scrobble(_ id: String, submission: Bool) async throws { _ = try await call("scrobble", ["id": id, "submission": String(submission)]) }
+
+    // ---- crate-hub (zones + Spotify): served by the web app's nginx on :4540 under /hub ----------
+    private static func hubURL(_ path: String) -> URL? {
+        guard let s = session, var c = URLComponents(url: s.server, resolvingAgainstBaseURL: false) else { return nil }
+        c.port = 4540   // ponytail: assumes the Crate web app runs on the Navidrome host; add a setting if that ever differs
+        c.path = "/hub" + path.split(separator: "?").first.map(String.init)!
+        var items = [URLQueryItem(name: "u", value: s.user), URLQueryItem(name: "t", value: s.token), URLQueryItem(name: "s", value: s.salt)]
+        if let q = path.split(separator: "?", maxSplits: 1).dropFirst().first { items += URLComponents(string: "?" + q)?.queryItems ?? [] }
+        c.queryItems = items
+        return c.url
+    }
+    private static func hubSend(_ path: String, body: Data?) async throws -> Data {
+        guard let u = hubURL(path) else { throw APIError.signedOut }
+        var req = URLRequest(url: u)
+        if let body { req.httpMethod = "POST"; req.httpBody = body; req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        if (resp as? HTTPURLResponse)?.statusCode != 200 {
+            struct E: Decodable { var error: String }
+            throw APIError.server((try? JSONDecoder().decode(E.self, from: data).error) ?? "Hub said \((resp as? HTTPURLResponse)?.statusCode ?? 0)")
+        }
+        return data
+    }
+    static func hub<T: Decodable>(_ path: String) async throws -> T { try JSONDecoder().decode(T.self, from: try await hubSend(path, body: nil)) }
+    static func hubPost(_ path: String, _ body: Cmd) async throws { _ = try await hubSend(path, body: try JSONEncoder().encode(body)) }
 
     /// Fetch 4 pages at a time until a short page comes back.
     private static func pages<T>(_ size: Int, _ page: @escaping (Int) async throws -> [T]) async throws -> [T] {

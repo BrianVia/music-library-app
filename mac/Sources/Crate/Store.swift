@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import CoreAudio
 import MediaPlayer
 import Observation
 
@@ -87,6 +88,7 @@ struct Folder: Identifiable, Hashable {
     private init() {
         if UserDefaults.standard.object(forKey: "volume") != nil { volume = UserDefaults.standard.float(forKey: "volume") }
         av.volume = volume
+        av.audioOutputDeviceUniqueID = outputUID
         timeObserver = av.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] t in
             MainActor.assumeIsolated { self?.tick(t.seconds) }
         }
@@ -100,42 +102,75 @@ struct Folder: Identifiable, Hashable {
     }
 
     // ---- queue ----------------------------------------------------------------------------------
-    func play(_ songs: [Song], from start: Int = 0) { queue = songs; load(start) }
+    // Every command goes to the selected zone: this Mac (AVPlayer below) or a speaker crate-hub runs.
+    private var zones: Zones { .shared }
+    func play(_ songs: [Song], from start: Int = 0) {
+        // ponytail: a speaker gets the next 500 tracks from the one you picked; keeps the request small
+        if zones.remote != nil { return zones.send("play", Cmd(songs: Array(songs.dropFirst(start).prefix(500)), start: 0)) }
+        queue = songs; load(start)
+    }
     func shuffle(_ songs: [Song]) { play(songs.shuffled()) }
     func playNext(_ songs: [Song]) {
+        if zones.remote != nil { return zones.send("add", Cmd(songs: songs, next: true)) }
         guard current != nil else { return play(songs) }
         queue.insert(contentsOf: songs, at: index + 1)
     }
-    func enqueue(_ songs: [Song]) { current == nil ? play(songs) : queue.append(contentsOf: songs) }
+    func enqueue(_ songs: [Song]) {
+        if zones.remote != nil { return zones.send("add", Cmd(songs: songs)) }
+        current == nil ? play(songs) : queue.append(contentsOf: songs)
+    }
     func remove(at i: Int) {
+        if zones.remote != nil { return zones.send("remove", Cmd(index: i)) }
         guard i != index, queue.indices.contains(i) else { return }
         queue.remove(at: i); if i < index { index -= 1 }
     }
-    func jump(_ i: Int) { load(i) }
+    func jump(_ i: Int) { zones.remote != nil ? zones.send("jump", Cmd(index: i)) : load(i) }
     func patch(_ id: String, _ change: (inout Song) -> Void) { for i in queue.indices where queue[i].id == id { change(&queue[i]) } }
 
     // ---- transport ------------------------------------------------------------------------------
     func toggle() {
+        if zones.remote != nil { return zones.send("toggle") }
         guard current != nil else { return }
         if av.currentItem == nil { return load(index) }
         playing ? av.pause() : av.play()
         playing.toggle(); nowPlaying()
     }
     func next(auto: Bool = false) {
+        if !auto, zones.remote != nil { return zones.send("next") }
         if auto && repeatMode == .one { return load(index) }
         if index + 1 < queue.count { return load(index + 1) }
         if repeatMode == .all && !queue.isEmpty { return load(0) }
         av.pause(); playing = false; nowPlaying()
     }
     func prev() {
+        if zones.remote != nil { return zones.send("prev") }
         if time > 3 || index == 0 { return seek(0) }
         load(index - 1)
     }
     func seek(_ t: Double) {
+        if zones.remote != nil { return zones.send("seek", Cmd(t: t)) }
         time = t
         av.seek(to: CMTime(seconds: t, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         nowPlaying()
     }
+    // ---- output device (AirPods, speakers…) for this Mac --------------------------------------------
+    /// nil = follow the system default output.
+    var outputUID: String? = UserDefaults.standard.string(forKey: "outputUID") {
+        didSet { av.audioOutputDeviceUniqueID = outputUID; UserDefaults.standard.set(outputUID, forKey: "outputUID") }
+    }
+    /// What this Mac is doing to the current track, Roon-style.
+    var quality: Quality? {
+        guard let s = current else { return nil }
+        let out = AudioOutputs.find(outputUID)
+        var q = Quality(source: s.sourceLabel, stream: "Original file", lossless: s.lossless, untouched: true, output: out?.name ?? "This Mac")
+        // Bit-perfect only matters for lossless files; resampling an MP3 isn't worth a warning.
+        if s.lossless, let out, let rate = s.samplingRate, rate > 0, Int(out.rate) != rate {
+            q.untouched = false; q.stream = "resampled to \((out.rate / 1000).formatted()) kHz"
+        }
+        if out?.bluetooth == true { q.lossyOutput = true; q.output = "\(out!.name) (Bluetooth)" }
+        return q
+    }
+
     func cycleRepeat() { repeatMode = repeatMode == .off ? .all : repeatMode == .all ? .one : .off }
 
     private func load(_ i: Int) {
@@ -202,3 +237,110 @@ struct Folder: Identifiable, Hashable {
 }
 
 extension Library { static let shared = Library() }
+
+// ---- zones: speakers run by crate-hub, plus "this Mac" -----------------------------------------------
+@MainActor @Observable final class Zones {
+    static let shared = Zones()
+    private(set) var zones: [Zone] = []
+    private(set) var spotifyLinked = false
+    private(set) var spotifyPlaylists: [SpPlaylist] = []
+    var error: String?
+    var selected = UserDefaults.standard.string(forKey: "zone") ?? "local" { didSet { UserDefaults.standard.set(selected, forKey: "zone") } }
+    /// Ticks twice a second while a speaker plays, so its seek bar moves between polls.
+    private(set) var clock = Date()
+    private var fetchedAt = Date()
+
+    var remote: Zone? { selected == "local" ? nil : zones.first { $0.id == selected } }
+
+    private init() {
+        Task { [weak self] in
+            while let self {
+                await self.refresh()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { if self?.remote?.playing == true { self?.clock = Date() } }
+        }
+    }
+
+    func refresh() async {
+        guard API.session != nil else { return }
+        do {
+            let r: ZoneList = try await API.hub("/zones")
+            zones = r.zones; fetchedAt = Date(); error = nil
+            if r.spotify && !spotifyLinked { spotifyPlaylists = (try? await API.hub("/spotify/playlists")) ?? [] }
+            spotifyLinked = r.spotify
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func time(_ z: Zone) -> Double {
+        _ = clock
+        let t = z.time + (z.playing ? Date().timeIntervalSince(fetchedAt) : 0)
+        return z.duration > 0 ? min(t, z.duration) : t
+    }
+
+    func send(_ cmd: String, _ body: Cmd = Cmd()) {
+        guard let z = remote else { return }
+        Task {
+            do { try await API.hubPost("/zones/\(z.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? z.id)/\(cmd)", body); await refresh() }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+
+    /// Spotify only plays on a speaker or a Spotify app, never inside Crate itself.
+    func playSpotify(uris: [String] = [], from: Int = 0, context: String? = nil) throws {
+        guard remote != nil else { throw APIError.server("Pick a speaker first. Spotify can't play inside Crate.") }
+        send("play", Cmd(spotify: context != nil ? .init(context: context, offset: from) : .init(uris: Array(uris.dropFirst(from).prefix(500)), offset: 0)))
+    }
+}
+
+/// Recently played playlists, for the Dock menu.
+struct Recent: Codable, Hashable { var spotify: Bool; var id: String; var name: String; var uri: String? }
+enum Recents {
+    static var all: [Recent] { (UserDefaults.standard.data(forKey: "recents")).flatMap { try? JSONDecoder().decode([Recent].self, from: $0) } ?? [] }
+    static func note(_ r: Recent) {
+        let list = [r] + all.filter { $0.id != r.id }
+        UserDefaults.standard.set(try? JSONEncoder().encode(Array(list.prefix(5))), forKey: "recents")
+    }
+}
+
+// ---- this Mac's audio outputs (CoreAudio) ----------------------------------------------------------
+struct AudioOut: Identifiable, Hashable { let id: String; let name: String; let bluetooth: Bool; let rate: Double }
+enum AudioOutputs {
+    private static func address(_ sel: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+    }
+    private static func read<T>(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector, _ value: T) -> T? {
+        var a = address(sel), v = value, size = UInt32(MemoryLayout<T>.size)
+        return AudioObjectGetPropertyData(obj, &a, 0, nil, &size, &v) == noErr ? v : nil
+    }
+    private static func string(_ d: AudioDeviceID, _ sel: AudioObjectPropertySelector) -> String? {
+        var a = address(sel), size = UInt32(MemoryLayout<CFString?>.size)
+        var v: Unmanaged<CFString>?
+        guard AudioObjectGetPropertyData(d, &a, 0, nil, &size, &v) == noErr, let v else { return nil }
+        return v.takeRetainedValue() as String
+    }
+    /// Every device that can play sound, with its sample rate and whether it's Bluetooth.
+    static func all() -> [AudioOut] {
+        var a = address(kAudioHardwarePropertyDevices), size: UInt32 = 0
+        let sys = AudioObjectID(kAudioObjectSystemObject)
+        guard AudioObjectGetPropertyDataSize(sys, &a, 0, nil, &size) == noErr else { return [] }
+        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(sys, &a, 0, nil, &size, &ids) == noErr else { return [] }
+        return ids.compactMap { d in
+            var s = address(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput), n: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(d, &s, 0, nil, &n) == noErr, n > 0,
+                  let uid = string(d, kAudioDevicePropertyDeviceUID), let name = string(d, kAudioObjectPropertyName),
+                  !uid.hasPrefix("CADefaultDeviceAggregate") else { return nil }
+            let t = read(d, kAudioDevicePropertyTransportType, UInt32(0)) ?? 0
+            return AudioOut(id: uid, name: name, bluetooth: t == kAudioDeviceTransportTypeBluetooth || t == kAudioDeviceTransportTypeBluetoothLE,
+                            rate: read(d, kAudioDevicePropertyNominalSampleRate, Float64(0)) ?? 0)
+        }
+    }
+    static var defaultUID: String? {
+        read(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, AudioDeviceID(0)).flatMap { string($0, kAudioDevicePropertyDeviceUID) }
+    }
+    /// The device playing for uid (nil = system default).
+    static func find(_ uid: String?) -> AudioOut? { let u = uid ?? defaultUID; return all().first { $0.id == u } }
+}

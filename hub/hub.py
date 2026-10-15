@@ -396,7 +396,7 @@ class Handler(BaseHTTPRequestHandler):
                             "tracks": [t for t in (sp_track(i.get("track") or i.get("item")) for i in items) if t]}
                 return self._send(200, sp.cached("pl:" + m[1], 120, load))
             if path == "/spotify/liked":
-                return self._send(200, sp.cached("liked", 120, lambda: {"name": "Liked Songs", "tracks": [sp_track(i["track"]) for i in sp.all_pages("/me/tracks")]}))
+                return self._send(200, sp.cached("liked", 120, lambda: {"id": "liked", "name": "Liked Songs", "tracks": [sp_track(i["track"]) for i in sp.all_pages("/me/tracks")]}))
             if path == "/spotify/search" and q.get("q"):
                 r = sp.call("GET", "/search", q=q["q"], type="track,playlist", limit=20)
                 return self._send(200, {"tracks": [sp_track(t) for t in r.get("tracks", {}).get("items", []) if t],
