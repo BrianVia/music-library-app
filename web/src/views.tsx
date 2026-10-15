@@ -1,16 +1,16 @@
 import { useDeferredValue, useMemo, useState } from 'react'
 import * as api from './api'
 import { fmtLong, fmtTime, isSmart, type Album, type Song } from './api'
-import { addToQueue, jump, playList, removeFromQueue, shuffleList, usePlayer } from './player'
+import { addToQueue, jump, playList, playSpotify, removeFromQueue, shuffleList, usePlayer } from './player'
 import { AlbumTile, Cover, Failed, Filter, Loading, Shelf, TrackTable, filterSongs, href, useData, useTint, KeyChip } from './ui'
 
-function Hero({ cover, kicker, title, children, round = false }: {
-  cover?: string; kicker?: React.ReactNode; title: string; children?: React.ReactNode; round?: boolean
+function Hero({ cover, image, kicker, title, children, round = false }: {
+  cover?: string; image?: string; kicker?: React.ReactNode; title: string; children?: React.ReactNode; round?: boolean
 }) {
   const tint = useTint(cover)
   return (
     <header className="hero" style={tint ? ({ '--tint': tint } as React.CSSProperties) : undefined}>
-      <Cover id={cover} size={600} className={`hero-art ${round ? 'round' : ''}`} />
+      {image ? <img className="cover hero-art" src={image} alt="" /> : <Cover id={cover} size={600} className={`hero-art ${round ? 'round' : ''}`} />}
       <div className="hero-text">
         {kicker && <div className="kicker">{kicker}</div>}
         <h1 className={title.length > 38 ? 'long' : ''}>{title}</h1>
@@ -220,7 +220,7 @@ export function Songs() {
   const genres = useMemo(() => base && tally(base, s => s.genre ?? ''), [base])
   const artistItems = useMemo(() => byGenre && tally(byGenre, s => s.artist), [byGenre])
   const albumItems = useMemo(() => byArtist && tally(byArtist, s => s.albumId, s => s.album), [byArtist])
-  const total = useMemo(() => list?.reduce((n, s) => n + s.duration, 0), [list])
+  const total = useMemo(() => list?.reduce((n, s) => n + (s.duration || 0), 0), [list])
   const pickGenre = (g: Pick) => { setGenre(g); setArtist(null); setAlbum(null) }
   const pickArtist = (a: Pick) => { setArtist(a); setAlbum(null) }
   const togglePanes = () => setPanes(p => { try { localStorage.setItem('crate.panes', p ? 'off' : 'on') } catch { /* ignore */ } return !p })
@@ -295,7 +295,7 @@ export function Search({ q }: { q: string }) {
 export function Queue() {
   const { queue, index } = usePlayer()
   if (!queue.length) return <div className="page"><div className="page-head"><h1>Queue</h1></div><div className="empty">Nothing queued. Double-click any track to start.</div></div>
-  const left = queue.slice(index + 1).reduce((n, s) => n + s.duration, 0)
+  const left = queue.slice(index + 1).reduce((n, s) => n + (s.duration || 0), 0)
   const from = Math.max(0, index - 20), to = Math.min(queue.length, index + 300)
   return (
     <div className="page">
@@ -315,6 +315,35 @@ export function Queue() {
         ) })}
       </ol>
       {to < queue.length && <p className="meta foot">…and {(queue.length - to).toLocaleString()} more.</p>}
+    </div>
+  )
+}
+
+// ---- spotify --------------------------------------------------------------------------------------
+export function SpotifyView({ id }: { id: string }) {
+  const { data: p, error } = useData(() => api.spotifyPlaylist(id), [id])
+  const { zone, zones } = usePlayer()
+  const [msg, setMsg] = useState('')
+  const [q, setQ] = useState('')
+  const dq = useDeferredValue(q)
+  const songs = useMemo(() => p && filterSongs(p.tracks.map(t => ({ ...t, albumId: '' }) as Song), dq), [p, dq])
+  if (error) return <Failed error={error} />
+  if (!p || !songs) return <Loading />
+  const here = zones.find(z => z.id === zone)
+  const play = (list: Song[], i: number) => { setMsg(''); playSpotify(list.map(s => s.id), i).catch(e => setMsg(e.message)) }
+  const total = p.tracks.reduce((n, t) => n + t.duration, 0)
+  return (
+    <div className="page">
+      <Hero image={p.image ?? p.tracks[0]?.image} title={p.name} kicker={<><span className="badge sp">Spotify</span>{p.owner && <span className="crumbs">by {p.owner}</span>}</>}>
+        <p className="meta">{p.tracks.length} tracks · {fmtLong(total)}{here ? ` · plays on ${here.name}` : ''}</p>
+        <div className="actions">
+          <button className="btn primary" onClick={() => play(songs, 0)} disabled={!songs.length}>▶ Play</button>
+          <button className="btn" onClick={() => play(songs.slice().sort(() => Math.random() - 0.5), 0)} disabled={!songs.length}>Shuffle</button>
+        </div>
+        {(msg || !here) && <p className="meta sp-note" role="status">{msg || 'Spotify plays on a speaker or a Spotify app. Pick one with the speaker button at the bottom right.'}</p>}
+      </Hero>
+      {p.tracks.length > 12 && <div className="page-tools"><Filter value={q} onChange={setQ} placeholder="Filter this playlist" /></div>}
+      <TrackTable songs={songs} cols={['track', 'title', 'artist', 'album', 'time']} onPlay={play} empty="This playlist is empty." />
     </div>
   )
 }

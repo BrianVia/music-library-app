@@ -167,7 +167,10 @@ export function filterSongs(songs: Song[], q: string) {
   }))
 }
 
-export function TrackTable({ songs: raw, cols = ALL_COLS, empty, dense = false }: { songs: Song[]; cols?: Col[]; empty?: ReactNode; dense?: boolean }) {
+/** onPlay replaces the library player (Spotify tracks aren't library songs: no queue menu, no ratings). */
+export function TrackTable({ songs: raw, cols = ALL_COLS, empty, dense = false, onPlay }: {
+  songs: Song[]; cols?: Col[]; empty?: ReactNode; dense?: boolean; onPlay?: (songs: Song[], i: number) => void
+}) {
   const songs = useSongs(raw)!
   const [sort, setSort] = useState<{ col: Col; dir: 1 | -1 } | null>(null)
   const sorted = useMemo(() => {
@@ -191,6 +194,7 @@ export function TrackTable({ songs: raw, cols = ALL_COLS, empty, dense = false }
   const { queue, index } = usePlayer()
   const playingId = queue[index]?.id
   const template = cols.map(c => COLS[c].width).join(' ')
+  const play = onPlay ?? playList
 
   const clickHeader = (c: Col) =>
     setSort(s => (!s || s.col !== c ? { col: c, dir: COLS[c].num && c !== 'track' && c !== 'year' ? -1 : 1 } : s.dir === (COLS[c].num && c !== 'track' && c !== 'year' ? -1 : 1) ? { col: c, dir: (s.dir * -1) as 1 | -1 } : null))
@@ -213,10 +217,10 @@ export function TrackTable({ songs: raw, cols = ALL_COLS, empty, dense = false }
             <div key={s.id + row.index} role="row" tabIndex={0} aria-rowindex={row.index + 1}
               className={`tr ${row.index % 2 ? 'odd' : ''} ${s.id === playingId ? 'now' : ''}`}
               style={{ position: 'absolute', inset: 0, height: row.size, transform: `translateY(${row.start - margin}px)` }}
-              onDoubleClick={() => playList(sorted, row.index)}
-              onKeyDown={e => e.key === 'Enter' && playList(sorted, row.index)}
-              onContextMenu={e => showMenu(e, songMenu(sorted, row.index))}>
-              {cols.map(c => <Cell key={c} col={c} s={s} i={row.index} play={() => playList(sorted, row.index)} />)}
+              onDoubleClick={() => play(sorted, row.index)}
+              onKeyDown={e => e.key === 'Enter' && play(sorted, row.index)}
+              onContextMenu={e => showMenu(e, onPlay ? [{ label: 'Play from here', run: () => play(sorted, row.index) }] : songMenu(sorted, row.index))}>
+              {cols.map(c => <Cell key={c} col={c} s={s} i={row.index} play={() => play(sorted, row.index)} />)}
             </div>
           )
         })}
@@ -234,7 +238,7 @@ function Cell({ col, s, i, play }: { col: Col; s: Song; i: number; play: () => v
       </span>)
     case 'title': return <span className="td c-title" title={s.title}>{s.title}</span>
     case 'artist': return <span className="td c-artist">{s.artistId ? <a href={href('artist', s.artistId)}>{s.artist}</a> : s.artist}</span>
-    case 'album': return <span className="td c-album"><a href={href('album', s.albumId)}>{s.album}</a></span>
+    case 'album': return <span className="td c-album">{s.albumId ? <a href={href('album', s.albumId)}>{s.album}</a> : s.album}</span>
     case 'genre': return <span className="td c-genre">{s.genre}</span>
     case 'year': return <span className="td num">{s.year || ''}</span>
     case 'bpm': return <span className="td num c-bpm">{s.bpm || ''}</span>

@@ -5,7 +5,7 @@ export type Song = {
   id: string; title: string; artist: string; artistId?: string; album: string; albumId: string
   track?: number; discNumber?: number; year?: number; genre?: string; duration: number; bitRate?: number
   suffix?: string; coverArt?: string; bpm?: number; userRating?: number; playCount?: number; played?: string
-  created?: string; comment?: string
+  created?: string; comment?: string; samplingRate?: number; bitDepth?: number
 }
 export type Album = {
   id: string; name: string; artist: string; artistId?: string; year?: number; genre?: string
@@ -55,8 +55,44 @@ export async function call<T = any>(endpoint: string, extra?: Record<string, str
   return body
 }
 
-export const streamUrl = (id: string) => `/rest/stream?${params({ id })}`
+export const streamUrl = (s: Song) => `/rest/stream?${params({ id: s.id, format: browserStream(s).format })}`
 export const coverUrl = (id: string | undefined, size = 300) => (id ? `/rest/getCoverArt?${params({ id, size })}` : '')
+
+// ---- crate-hub: speakers (zones) + Spotify, same origin under /hub ------------------------------------
+async function hubFetch<T>(path: string, body?: unknown): Promise<T> {
+  const r = await fetch(`/hub${path}${path.includes('?') ? '&' : '?'}${params()}`, body === undefined ? undefined
+    : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+  const j = await r.json().catch(() => ({ error: `Hub said ${r.status}` }))
+  if (!r.ok) throw new Error(j.error || `Hub said ${r.status}`)
+  return j
+}
+export const hubGet = <T = any>(path: string) => hubFetch<T>(path)
+export const hubPost = (path: string, body: unknown = {}) => hubFetch(path, body)
+
+export type SpPlaylist = { id: string; uri: string; name: string; image?: string; count: number; owner?: string; description?: string }
+export type SpTrack = { id: string; title: string; artist: string; album: string; duration: number; image?: string }
+export const spotifyPlaylists = () => cached('sp:lists', () => hubGet<SpPlaylist[]>('/spotify/playlists'))
+export const spotifyPlaylist = (id: string) => cached(`sp:${id}`, () =>
+  hubGet<SpPlaylist & { tracks: SpTrack[] }>(id === 'liked' ? '/spotify/liked' : `/spotify/playlist/${id}`))
+
+// ---- quality: what the file is, and what reaches your ears (same rules as hub/hub.py) ------------------
+export type Quality = { source: string; stream: string; lossless: boolean; untouched: boolean; output?: string }
+export function lossless(s: Song) {
+  const suf = (s.suffix ?? '').toLowerCase()
+  // m4a is AAC (lossy, ~256 kbps) or ALAC (lossless, 1000+ kbps); Navidrome doesn't expose the codec.
+  return ['flac', 'wav', 'aif', 'aiff'].includes(suf) || (['m4a', 'alac'].includes(suf) && (s.bitRate ?? 0) > 500)
+}
+export function sourceLabel(s: Song) {
+  const suf = (s.suffix ?? '?').toUpperCase()
+  if (lossless(s) && s.bitDepth && s.samplingRate) return `${suf} ${s.bitDepth}-bit / ${s.samplingRate / 1000} kHz`
+  return s.bitRate ? `${suf} ${s.bitRate} kbps` : suf
+}
+/** Browsers play everything as-is except AIFF and ALAC; those become FLAC so they stay lossless. */
+export function browserStream(s: Song): { format: string; quality: Quality } {
+  const suf = (s.suffix ?? '').toLowerCase(), ll = lossless(s)
+  const convert = suf === 'aif' || suf === 'aiff' || (suf === 'm4a' && ll)
+  return { format: convert ? 'flac' : 'raw', quality: { source: sourceLabel(s), stream: convert ? 'Converted to FLAC (lossless)' : 'Original file', lossless: ll, untouched: !convert, output: 'This browser' } }
+}
 
 // ---- cached reads -------------------------------------------------------------------------------
 const cache = new Map<string, Promise<any>>()
