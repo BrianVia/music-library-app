@@ -20,8 +20,9 @@ if [ -f icon.png ]; then
 fi
 codesign --force --sign - "$APP"   # ad-hoc: runs on this Mac; no Apple developer account needed
 if [ "${1:-}" = "--install" ]; then
+  DEST="${INSTALL_DIR:-$HOME/Applications}"   # the MacBook uses INSTALL_DIR=/Applications
   pkill -x Crate || true
-  rm -rf ~/Applications/Crate.app && mkdir -p ~/Applications && cp -R "$APP" ~/Applications/
-  echo "Installed ~/Applications/Crate.app"
+  rm -rf "$DEST/Crate.app" && mkdir -p "$DEST" && cp -R "$APP" "$DEST/"
+  echo "Installed $DEST/Crate.app"
 fi
 echo "Built $APP"

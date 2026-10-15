@@ -339,11 +339,17 @@ struct AlbumPage: View {
 struct ArtistsPage: View {
     @State private var artists: [Artist]?
     @State private var q = ""
+    /// A–Z sections, "#" first. Its own function: inline, it times out the type checker.
+    static func groups(_ all: [Artist], _ needle: String) -> [(key: String, value: [Artist])] {
+        let shown = all.filter { needle.isEmpty || $0.name.lowercased().contains(needle) }
+        let byLetter: [String: [Artist]] = Dictionary(grouping: shown) { (a: Artist) -> String in
+            guard let c = a.name.first, c.isLetter else { return "#" }
+            return String(c).uppercased()
+        }
+        return byLetter.sorted { a, b in a.key == "#" || (b.key != "#" && a.key < b.key) }
+    }
     var body: some View {
-        let needle = q.lowercased()
-        let groups = Dictionary(grouping: (artists ?? []).filter { needle.isEmpty || $0.name.lowercased().contains(needle) }) { a in
-            a.name.first.map { $0.isLetter ? String($0).uppercased() : "#" } ?? "#"
-        }.sorted { $0.key == "#" ? true : $1.key == "#" ? false : $0.key < $1.key }
+        let groups = Self.groups(artists ?? [], q.lowercased())
         VStack(spacing: 0) {
             PageTitle(title: "Artists", meta: artists.map { $0.count.formatted() }) { FilterField(text: $q, prompt: "Filter artists") }
             if artists == nil { Loading() } else {
@@ -528,7 +534,7 @@ struct SpotifyPage: View {
                     Button("Shuffle") { play(songs.shuffled(), 0) }.controlSize(.large)
                     if (p.tracks?.count ?? 0) > 12 { FilterField(text: $q, prompt: "Filter this playlist").frame(width: 240) }
                 }
-                if let note = error ?? (zones.remote == nil ? "Spotify plays on a speaker or a Spotify app. Pick one with the speaker menu at the bottom right." : nil) {
+                if let note = error {
                     Text(note).font(.callout).foregroundStyle(Color.text3).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 32).padding(.bottom, 10)
                 }
                 TrackTable(songs: songs, kind: "spotify", hidden: ["genre", "year", "bpm", "key", "rating", "plays"], onPlay: play)
@@ -544,10 +550,12 @@ struct SpotifyPage: View {
     }
     private func play(_ list: [Song], _ i: Int) {
         error = nil
-        do {
-            try zones.playSpotify(uris: list.map(\.id), from: i)
-            if let p = playlist, id != "liked" { Recents.note(Recent(spotify: true, id: p.id, name: p.name, uri: p.uri ?? "spotify:playlist:\(p.id)")) }
-        } catch { self.error = error.localizedDescription }
+        Task {
+            do {
+                try await zones.playSpotify(uris: list.map(\.id), from: i)
+                if let p = playlist, id != "liked" { Recents.note(Recent(spotify: true, id: p.id, name: p.name, uri: p.uri ?? "spotify:playlist:\(p.id)")) }
+            } catch { self.error = error.localizedDescription }
+        }
     }
 }
 

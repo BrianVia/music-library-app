@@ -105,6 +105,7 @@ struct Folder: Identifiable, Hashable {
     // Every command goes to the selected zone: this Mac (AVPlayer below) or a speaker crate-hub runs.
     private var zones: Zones { .shared }
     func play(_ songs: [Song], from start: Int = 0) {
+        if let z = zones.remote, z.kind == "spotify" { zones.send("stop", to: z.id); zones.selected = "local" }
         // ponytail: a speaker gets the next 500 tracks from the one you picked; keeps the request small
         if zones.remote != nil { return zones.send("play", Cmd(songs: Array(songs.dropFirst(start).prefix(500)), start: 0)) }
         queue = songs; load(start)
@@ -170,6 +171,8 @@ struct Folder: Identifiable, Hashable {
         if out?.bluetooth == true { q.lossyOutput = true; q.output = "\(out!.name) (Bluetooth)" }
         return q
     }
+
+    func pauseLocal() { if playing { av.pause(); playing = false; nowPlaying() } }
 
     func cycleRepeat() { repeatMode = repeatMode == .off ? .all : repeatMode == .all ? .one : .off }
 
@@ -280,18 +283,37 @@ extension Library { static let shared = Library() }
         return z.duration > 0 ? min(t, z.duration) : t
     }
 
-    func send(_ cmd: String, _ body: Cmd = Cmd()) {
-        guard let z = remote else { return }
+    func send(_ cmd: String, _ body: Cmd = Cmd(), to zoneId: String? = nil) {
+        guard let id = zoneId ?? remote?.id else { return }
         Task {
-            do { try await API.hubPost("/zones/\(z.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? z.id)/\(cmd)", body); await refresh() }
+            do { try await API.hubPost("/zones/\(id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id)/\(cmd)", body); await refresh() }
             catch { self.error = error.localizedDescription }
         }
     }
 
-    /// Spotify only plays on a speaker or a Spotify app, never inside Crate itself.
-    func playSpotify(uris: [String] = [], from: Int = 0, context: String? = nil) throws {
-        guard remote != nil else { throw APIError.server("Pick a speaker first. Spotify can't play inside Crate.") }
-        send("play", Cmd(spotify: context != nil ? .init(context: context, offset: from) : .init(uris: Array(uris.dropFirst(from).prefix(500)), offset: 0)))
+    /// Spotify never plays inside Crate. On a speaker it plays there; on "This Mac" it plays through
+    /// the Spotify app on this Mac (opened if needed), and that becomes the selected zone so the bar shows it.
+    func playSpotify(uris: [String] = [], from: Int = 0, context: String? = nil) async throws {
+        let body = Cmd(spotify: context != nil ? .init(context: context, offset: from) : .init(uris: Array(uris.dropFirst(from).prefix(500)), offset: 0))
+        if remote == nil {
+            Player.shared.pauseLocal()
+            var app = thisMacSpotify
+            if app == nil {
+                NSWorkspace.shared.open(URL(string: "spotify:")!)
+                for _ in 0..<20 where app == nil { try? await Task.sleep(for: .seconds(1)); await refresh(); app = thisMacSpotify }
+            }
+            guard let app else { throw APIError.server("Couldn't find the Spotify app on this Mac. Open Spotify once, then try again.") }
+            selected = app.id
+        }
+        try await API.hubPost("/zones/\(selected.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? selected)/play", body)
+        await refresh()
+    }
+
+    /// The Spotify Connect device that is this Mac's Spotify app ("Brian's MacBook Pro (2)" for "Brian's MacBook Pro").
+    var thisMacSpotify: Zone? {
+        let mine = zones.filter { $0.kind == "spotify" && $0.model == "Computer" }
+        let host = (Host.current().localizedName ?? "").lowercased()
+        return mine.first { !host.isEmpty && $0.name.lowercased().hasPrefix(host) } ?? (mine.count == 1 ? mine[0] : nil)
     }
 }
 

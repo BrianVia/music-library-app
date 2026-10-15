@@ -117,7 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     static func replay(_ r: Recent) {
         Recents.note(r)
-        if r.spotify { try? Zones.shared.playSpotify(context: r.uri); return }
+        if r.spotify { Task { try? await Zones.shared.playSpotify(context: r.uri) }; return }
         Task { if let pl = try? await API.playlist(r.id) { Player.shared.play(Library.shared.resolve(pl.entry ?? [])) } }
     }
 }
