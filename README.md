@@ -7,7 +7,11 @@ Brian's music library, served by Navidrome, with MediaMonkey 5 history carried o
   - LAN / Tailscale: `http://via-server:4533`
   - Proxy: a public HTTPS address through SWAG (see the SWAG config in `~/docker`)
   - Login: `NAVIDROME_USER` / `NAVIDROME_PASSWORD` in `~/docker/.env`
-- **Clients:** any Subsonic app. Mac: Feishin. iPhone: play:Sub or Substreamer.
+- **Clients:**
+  - **Crate web** (`web/`): `http://via-server:4540`, the `crate` nginx service in `~/docker/docker-compose.yml`. Rebuild: `cd web && pnpm build` (the container serves `web/dist` live).
+  - **Crate for Mac** (`mac/`): SwiftUI, built with Command Line Tools only (no Xcode) on the Mac mini: `rsync` `mac/` over, then `./build.sh --install`. Uses SDK 26.x because SDK 27 makes `@State` an Xcode-only macro.
+  - Any other Subsonic app works too (iPhone: play:Sub, Substreamer).
+- **Design:** `.impeccable.md`. Both clients share the palette and layout.
 
 ## MediaMonkey migration
 
