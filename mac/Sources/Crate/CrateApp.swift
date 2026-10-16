@@ -426,9 +426,9 @@ struct ZonePicker: View {
         let here = zones.remote
         Menu {
             Section("This Mac") {
-                let def = AudioOutputs.find(nil)
+                let def = Outputs.shared.find(nil)
                 Button { pick(nil) } label: { check("System output\(def.map { " (\($0.name))" } ?? "")", here == nil && player.outputUID == nil) }
-                ForEach(AudioOutputs.all()) { d in
+                ForEach(Outputs.shared.list) { d in
                     Button { pick(d.id) } label: { check(d.name + (d.bluetooth ? "  ·  Bluetooth" : ""), here == nil && player.outputUID == d.id) }
                 }
             }
@@ -441,7 +441,7 @@ struct ZonePicker: View {
                 if zones.zones.isEmpty { Text(zones.error ?? "Looking for speakers…") }
             }
         } label: {
-            Label(here?.name ?? AudioOutputs.find(player.outputUID)?.name ?? "This Mac", systemImage: here != nil ? "hifispeaker.fill" : "laptopcomputer")
+            Label(here?.name ?? Outputs.shared.find(player.outputUID)?.name ?? "This Mac", systemImage: here != nil ? "hifispeaker.fill" : "laptopcomputer")
                 .font(.callout).foregroundStyle(here != nil ? Color.amber : Color.text2)
         }
         .menuStyle(.borderlessButton).fixedSize().help("Where the music plays")

@@ -162,7 +162,7 @@ struct Folder: Identifiable, Hashable {
     /// What this Mac is doing to the current track, Roon-style.
     var quality: Quality? {
         guard let s = current else { return nil }
-        let out = AudioOutputs.find(outputUID)
+        let out = Outputs.shared.find(outputUID)
         var q = Quality(source: s.sourceLabel, stream: "Original file", lossless: s.lossless, untouched: true, output: out?.name ?? "This Mac")
         // Bit-perfect only matters for lossless files; resampling an MP3 isn't worth a warning.
         if s.lossless, let out, let rate = s.samplingRate, rate > 0, Int(out.rate) != rate {
@@ -363,6 +363,26 @@ enum AudioOutputs {
     static var defaultUID: String? {
         read(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, AudioDeviceID(0)).flatMap { string($0, kAudioDevicePropertyDeviceUID) }
     }
+}
+
+/// Live list of this Mac's outputs. CoreAudio tells us when devices come and go (AirPods connect, a DAC unplugs…).
+@MainActor @Observable final class Outputs {
+    static let shared = Outputs()
+    private(set) var list = AudioOutputs.all()
+    private(set) var defaultUID = AudioOutputs.defaultUID
+    private init() {
+        for sel in [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultOutputDevice] {
+            var a = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &a, .main) { _, _ in
+                MainActor.assumeIsolated { Outputs.shared.reload() }
+            }
+        }
+    }
+    private func reload() {
+        list = AudioOutputs.all(); defaultUID = AudioOutputs.defaultUID
+        // The picked device left (AirPods back in the case): fall back to the system output instead of going silent.
+        if let uid = Player.shared.outputUID, !list.contains(where: { $0.id == uid }) { Player.shared.outputUID = nil }
+    }
     /// The device playing for uid (nil = system default).
-    static func find(_ uid: String?) -> AudioOut? { let u = uid ?? defaultUID; return all().first { $0.id == u } }
+    func find(_ uid: String?) -> AudioOut? { let u = uid ?? defaultUID; return list.first { $0.id == u } }
 }
