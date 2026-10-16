@@ -99,6 +99,15 @@ struct Zone: Decodable, Identifiable, Equatable {
     var queue: [Song]?
     var index: Int?
     var quality: Quality?
+    var icon: String {
+        switch kind == "spotify" ? model ?? "" : "Speaker" {
+        case "Computer": "laptopcomputer"
+        case "Smartphone": "iphone"
+        case "Tablet": "ipad"
+        case "TV": "tv"
+        default: "hifispeaker"
+        }
+    }
 }
 struct ZoneList: Decodable { var zones: [Zone]; var spotify: Bool }
 

@@ -328,7 +328,23 @@ enum Recents {
 }
 
 // ---- this Mac's audio outputs (CoreAudio) ----------------------------------------------------------
-struct AudioOut: Identifiable, Hashable { let id: String; let name: String; let bluetooth: Bool; let rate: Double }
+struct AudioOut: Identifiable, Hashable {
+    let id: String; let name: String; let transport: UInt32; let rate: Double
+    var bluetooth: Bool { transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE }
+    /// SF Symbol for the menu + player bar. ponytail: name-based guess; CoreAudio doesn't say "these are AirPods".
+    var icon: String {
+        let n = name.lowercased()
+        if n.contains("airpods max") { return "airpodsmax" }
+        if n.contains("airpods pro") { return "airpodspro" }
+        if n.contains("airpods") { return "airpods" }
+        if n.contains("beats") { return "beats.headphones" }
+        if bluetooth || n.contains("headphone") { return "headphones" }
+        if transport == kAudioDeviceTransportTypeHDMI || transport == kAudioDeviceTransportTypeDisplayPort { return "display" }
+        if transport == kAudioDeviceTransportTypeAirPlay { return "airplayaudio" }
+        if transport == kAudioDeviceTransportTypeBuiltIn { return "laptopcomputer" }
+        return "hifispeaker"
+    }
+}
 enum AudioOutputs {
     private static func address(_ sel: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: kAudioObjectPropertyElementMain)
@@ -356,7 +372,7 @@ enum AudioOutputs {
                   let uid = string(d, kAudioDevicePropertyDeviceUID), let name = string(d, kAudioObjectPropertyName),
                   !uid.hasPrefix("CADefaultDeviceAggregate") else { return nil }
             let t = read(d, kAudioDevicePropertyTransportType, UInt32(0)) ?? 0
-            return AudioOut(id: uid, name: name, bluetooth: t == kAudioDeviceTransportTypeBluetooth || t == kAudioDeviceTransportTypeBluetoothLE,
+            return AudioOut(id: uid, name: name, transport: t,
                             rate: read(d, kAudioDevicePropertyNominalSampleRate, Float64(0)) ?? 0)
         }
     }

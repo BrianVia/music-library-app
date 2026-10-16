@@ -427,28 +427,27 @@ struct ZonePicker: View {
         Menu {
             Section("This Mac") {
                 let def = Outputs.shared.find(nil)
-                Button { pick(nil) } label: { check("System output\(def.map { " (\($0.name))" } ?? "")", here == nil && player.outputUID == nil) }
+                item("System output\(def.map { " (\($0.name))" } ?? "")", def?.icon ?? "speaker.wave.2", here == nil && player.outputUID == nil) { pick(nil) }
                 ForEach(Outputs.shared.list) { d in
-                    Button { pick(d.id) } label: { check(d.name + (d.bluetooth ? "  ·  Bluetooth" : ""), here == nil && player.outputUID == d.id) }
+                    item(d.name + (d.bluetooth ? "  ·  Bluetooth" : ""), d.icon, here == nil && player.outputUID == d.id) { pick(d.id) }
                 }
             }
             Section("Speakers") {
                 ForEach(zones.zones) { z in
-                    Button { zones.selected = z.id } label: {
-                        check(z.name + (z.playing && z.now != nil ? "  ▶ \(z.now!.title)" : z.kind == "spotify" ? "  ·  Spotify" : ""), zones.selected == z.id)
-                    }
+                    item(z.name + (z.playing && z.now != nil ? "  ▶ \(z.now!.title)" : z.kind == "spotify" ? "  ·  Spotify" : ""), z.icon, zones.selected == z.id) { zones.selected = z.id }
                 }
                 if zones.zones.isEmpty { Text(zones.error ?? "Looking for speakers…") }
             }
         } label: {
-            Label(here?.name ?? Outputs.shared.find(player.outputUID)?.name ?? "This Mac", systemImage: here != nil ? "hifispeaker.fill" : "laptopcomputer")
+            Label(here?.name ?? Outputs.shared.find(player.outputUID)?.name ?? "This Mac", systemImage: here?.icon ?? Outputs.shared.find(player.outputUID)?.icon ?? "laptopcomputer")
                 .font(.callout).foregroundStyle(here != nil ? Color.amber : Color.text2)
         }
         .menuStyle(.borderlessButton).fixedSize().help("Where the music plays")
     }
     private func pick(_ uid: String?) { zones.selected = "local"; player.outputUID = uid }
-    @ViewBuilder private func check(_ title: String, _ on: Bool) -> some View {
-        if on { Label(title, systemImage: "checkmark") } else { Text(title) }
+    /// A Toggle gets the native menu checkmark, so the label is free to show the device icon.
+    private func item(_ title: String, _ icon: String, _ on: Bool, _ action: @escaping () -> Void) -> some View {
+        Toggle(isOn: Binding(get: { on }, set: { _ in action() })) { Label(title, systemImage: icon) }
     }
 }
 
