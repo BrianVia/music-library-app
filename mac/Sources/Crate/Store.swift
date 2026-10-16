@@ -3,6 +3,7 @@ import AppKit
 import CoreAudio
 import MediaPlayer
 import Observation
+import os
 
 /// One copy of every song, loaded once. Views resolve ids through it so ratings and play counts
 /// changed anywhere show up everywhere.
@@ -83,6 +84,8 @@ struct Folder: Identifiable, Hashable {
     private let av = AVPlayer()
     private var counted = false
     private var timeObserver: Any?
+    private var statusObserver: NSKeyValueObservation?
+    private static let log = Logger(subsystem: "com.brianvia.crate", category: "remote")
     var onPlayed: ((String) -> Void)?
 
     private init() {
@@ -96,6 +99,16 @@ struct Folder: Identifiable, Hashable {
             MainActor.assumeIsolated {
                 guard let self, (n.object as? AVPlayerItem) === self.av.currentItem else { return }
                 self.next(auto: true)
+            }
+        }
+        // AVPlayer can stop by itself (AirPods hop to the iPhone, output unplugged). Follow it, so the
+        // next AirPods press plays instead of "pausing" something already paused.
+        statusObserver = av.observe(\.timeControlStatus) { [weak self] av, _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.current != nil, self.playing != (av.timeControlStatus != .paused) else { return }
+                    self.playing.toggle(); self.nowPlaying()
+                }
             }
         }
         remoteCommands()
@@ -172,6 +185,9 @@ struct Folder: Identifiable, Hashable {
         return q
     }
 
+    /// Playing on whichever zone is selected (a speaker, or this Mac).
+    var isPlaying: Bool { zones.remote?.playing ?? playing }
+
     func pauseLocal() { if playing { av.pause(); playing = false; nowPlaying() } }
 
     func cycleRepeat() { repeatMode = repeatMode == .off ? .all : repeatMode == .all ? .one : .off }
@@ -205,11 +221,20 @@ struct Folder: Identifiable, Hashable {
     // ---- media keys + Control Center ------------------------------------------------------------
     private func remoteCommands() {
         let c = MPRemoteCommandCenter.shared()
-        c.togglePlayPauseCommand.addTarget { [weak self] _ in self?.toggle(); return .success }
-        c.playCommand.addTarget { [weak self] _ in if self?.playing == false { self?.toggle() }; return .success }
-        c.pauseCommand.addTarget { [weak self] _ in if self?.playing == true { self?.toggle() }; return .success }
-        c.nextTrackCommand.addTarget { [weak self] _ in self?.next(); return .success }
-        c.previousTrackCommand.addTarget { [weak self] _ in self?.prev(); return .success }
+        // AirPods presses, media keys and Control Center all land here. Logged so a press that "did nothing"
+        // can be traced: log show --last 5m --predicate 'subsystem == "com.brianvia.crate"'
+        func on(_ cmd: MPRemoteCommand, _ name: String, _ run: @escaping (Player) -> Void) {
+            cmd.addTarget { [weak self] _ in
+                Player.log.info("remote \(name, privacy: .public)")
+                if let self { run(self) }
+                return .success
+            }
+        }
+        on(c.togglePlayPauseCommand, "toggle") { $0.toggle() }
+        on(c.playCommand, "play") { if !$0.isPlaying { $0.toggle() } }
+        on(c.pauseCommand, "pause") { if $0.isPlaying { $0.toggle() } }
+        on(c.nextTrackCommand, "next") { $0.next() }
+        on(c.previousTrackCommand, "prev") { $0.prev() }
         c.changePlaybackPositionCommand.addTarget { [weak self] e in
             if let e = e as? MPChangePlaybackPositionCommandEvent { self?.seek(e.positionTime) }
             return .success
