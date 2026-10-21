@@ -3,6 +3,7 @@
 
   python3 mm_migrate.py playlists   # write .m3u8 / .nsp files into Music/Playlists/MediaMonkey
   python3 mm_migrate.py annotate    # push ratings + play history into Navidrome (after its scan finishes)
+  python3 mm_migrate.py dates       # give Navidrome real "date added" values (writes navidrome.db; back it up first)
   python3 mm_migrate.py selftest
 
 Navidrome login comes from NAVIDROME_USER / NAVIDROME_PASSWORD (env, else ~/docker/.env).
@@ -237,6 +238,38 @@ def cmd_annotate():
           f"rated/played but not in Navidrome: {no_match}")
 
 
+FIRST_SCAN = "2026-10-15"  # the day Navidrome first scanned the library; every song then got this as "added"
+
+
+def nd_stamp(d):
+    """Navidrome's timestamp text. All UTC, so these strings sort as dates."""
+    return d.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S+00:00")
+
+
+def added_date(mm_added, birth, mtime):
+    """MediaMonkey's DateAdded when it knew the song, else the older file date (copy time vs. modified time)."""
+    if mm_added:
+        return nd_stamp(mm_added)
+    dates = [d for d in (birth, mtime) if d and d >= "2000"]
+    return min(dates) if dates else None
+
+
+def cmd_dates():
+    """Albums take their oldest song's date. Only song rows still stamped with FIRST_SCAN change, so songs added later keep Navidrome's real date and
+    re-runs are no-ops. Navidrome keeps created_at across rescans, so this sticks."""
+    mm = {s["rel"].lower(): s["added"] for s in load_songs(open_mm(), library_index()).values() if s["rel"]}
+    nd = sqlite3.connect(ND_DB, timeout=30)
+    rows = nd.execute("SELECT id, path, birth_time, updated_at FROM media_file WHERE substr(created_at, 1, 10) = ?",
+                      (FIRST_SCAN,)).fetchall()
+    fixes = [(d, i) for i, path, birth, mtime in rows if (d := added_date(mm.get(path.lower()), birth, mtime))]
+    with nd:
+        nd.executemany("UPDATE media_file SET created_at = ? WHERE id = ?", fixes)
+        albums = nd.execute("""UPDATE album SET created_at = (SELECT min(created_at) FROM media_file m WHERE m.album_id = album.id)
+                               WHERE created_at > (SELECT min(created_at) FROM media_file m WHERE m.album_id = album.id)""").rowcount
+    from_mm = sum(1 for _, path, *_ in rows if mm.get(path.lower()))
+    print(f"Songs re-dated: {len(fixes)} of {len(rows)} (from MediaMonkey: {from_mm}, from file dates: {len(fixes) - from_mm})  albums: {albums}")
+
+
 def cmd_selftest():
     assert ole(40366.5).date().isoformat() == "2010-07-07"
     assert ole(0) is None and ole(None) is None
@@ -249,11 +282,15 @@ def cmd_selftest():
                                     {"field": "", "operator": "=", "value": "13"}]}}
     got, skipped = frozen_members(rule, rows)
     assert [x["id"] for x in got] == [2, 3] and len(skipped) == 1
+    assert nd_stamp(datetime(2015, 3, 4, 5, 6, 7, tzinfo=timezone.utc)) == "2015-03-04 05:06:07+00:00"
+    assert added_date(datetime(2015, 3, 4, tzinfo=timezone.utc), "2024-12-12 1", "2019-01-01 1") == "2015-03-04 00:00:00+00:00"
+    assert added_date(None, "2024-12-12 1", "2019-01-01 1") == "2019-01-01 1"
+    assert added_date(None, "2024-12-12 1", "1980-01-01 1") == "2024-12-12 1" and added_date(None, None, None) is None
     print("selftest ok")
 
 
 if __name__ == "__main__":
-    cmds = {"playlists": cmd_playlists, "annotate": cmd_annotate, "selftest": cmd_selftest}
+    cmds = {"playlists": cmd_playlists, "annotate": cmd_annotate, "dates": cmd_dates, "selftest": cmd_selftest}
     if len(sys.argv) != 2 or sys.argv[1] not in cmds:
         sys.exit(__doc__)
     cmds[sys.argv[1]]()

@@ -506,7 +506,7 @@ struct PlaylistPage: View {
             } else { Loading() }
         }
         .background(Color.bg)
-        .task(id: id) { playlist = try? await API.playlist(id) }
+        .task(id: "\(id) \(lib.songs.count)") { playlist = try? await API.playlist(id) }   // count: Recently Added is built from the library, which may still be loading
         .onChange(of: Player.shared.current?.id) { _, now in
             if let p = playlist, let now, p.entry?.contains(where: { $0.id == now }) == true { Recents.note(Recent(spotify: false, id: p.id, name: p.leaf)) }
         }

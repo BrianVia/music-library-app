@@ -132,7 +132,15 @@ export const artist = (id: string) => cached(`artist:${id}`, async () => {
 })
 
 export const playlists = () => cached('playlists', async () => (await call('getPlaylists')).playlists.playlist as Playlist[] ?? [])
-export const playlist = (id: string) => cached(`playlist:${id}`, async () => (await call('getPlaylist', { id })).playlist as Playlist)
+export const playlist = (id: string) => id === RECENT ? recentlyAdded()
+  : cached(`playlist:${id}`, async () => (await call('getPlaylist', { id })).playlist as Playlist)
+
+/** Built-in "Recently Added": every song, newest first. `created` is the real date added (see mm_migrate.py dates). */
+export const RECENT = 'recent'
+const recentlyAdded = async (): Promise<Playlist> => {
+  const entry = [...await allSongs()].sort((a, b) => (b.created ?? '').localeCompare(a.created ?? ''))
+  return { id: RECENT, name: 'Recently Added', songCount: entry.length, duration: entry.reduce((n, s) => n + (s.duration || 0), 0), entry } as Playlist
+}
 
 export const search = (query: string) => call('search3', { query, songCount: 100, albumCount: 24, artistCount: 12 })
   .then(r => r.searchResult3 as { song?: Song[]; album?: Album[]; artist?: Artist[] })
@@ -166,7 +174,7 @@ export function playlistTree(all: Playlist[]): Folder {
   return root
 }
 
-export const isSmart = (p: Playlist) => /auto-playlist/i.test(p.comment ?? '')
+export const isSmart = (p: Playlist) => p.id === RECENT || /auto-playlist/i.test(p.comment ?? '')
 
 export function fmtTime(sec = 0) {
   const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = Math.floor(sec % 60)

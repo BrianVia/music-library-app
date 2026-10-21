@@ -20,6 +20,7 @@ struct Song: Codable, Identifiable, Hashable {
     var userRating: Int?
     var playCount: Int?
     var played: String?
+    var created: String?   // date added
     var comment: String?
     var coverArt: String?
     var bitRate: Int?
@@ -166,7 +167,9 @@ struct Playlist: Decodable, Identifiable, Hashable {
     var comment: String?
     var coverArt: String?
     var entry: [Song]?
-    var isSmart: Bool { comment?.localizedCaseInsensitiveContains("auto-playlist") ?? false }
+    var isSmart: Bool { id == Playlist.recent || comment?.localizedCaseInsensitiveContains("auto-playlist") ?? false }
+    /// Built-in "Recently Added": every song, newest first (see Library.recentlyAdded).
+    static let recent = "recent"
     /// Folders live in the name, "/"-separated (see mm_migrate.py).
     var parts: [String] { name.split(separator: "/").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
     var leaf: String { parts.last ?? name }
@@ -270,6 +273,7 @@ enum API {
     }
     static func playlists() async throws -> [Playlist] { try await call("getPlaylists").playlists?.playlist ?? [] }
     static func playlist(_ id: String) async throws -> Playlist {
+        if id == Playlist.recent { return await Library.shared.recentlyAdded() }
         guard let p = try await call("getPlaylist", ["id": id]).playlist else { throw APIError.server("Playlist not found") }
         return p
     }

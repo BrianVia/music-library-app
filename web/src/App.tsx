@@ -106,6 +106,7 @@ function Sidebar({ view, id }: { view: string; id?: string }) {
       </nav>
       <h2 className="side-head">Playlists{data && <span>{data.length}</span>}</h2>
       <div className="tree" role="tree" aria-label="Playlists">
+        <a role="treeitem" className="node" style={{ '--depth': 0 } as React.CSSProperties} href={href('playlist', api.RECENT)} aria-current={view === 'playlist' && id === api.RECENT ? 'page' : undefined}><span className="glyph" aria-hidden>✦</span>Recently Added</a>
         {tree ? <FolderNode f={tree} open={open} toggle={toggleFolder} active={view === 'playlist' ? id : undefined} depth={0} />
           : <div className="meta pad">Loading…</div>}
       </div>

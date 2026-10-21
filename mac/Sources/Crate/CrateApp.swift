@@ -265,6 +265,7 @@ struct Sidebar: View {
                 Label("Queue", systemImage: "list.bullet").tag(Route.queue)
             }
             Section("Playlists") {
+                Label("Recently Added", systemImage: "sparkles").tag(Route.playlist(Playlist.recent))
                 FolderRows(folder: Folder.tree(lib.playlists), open: open)
             }
             if Zones.shared.spotifyLinked {

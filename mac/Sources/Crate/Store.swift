@@ -27,6 +27,13 @@ import os
         loading = false
     }
 
+    /// `created` is the real date added (mm_migrate.py dates put MediaMonkey's back).
+    func recentlyAdded() -> Playlist {
+        let entry: [Song] = songs.sorted { (a: Song, b: Song) in (a.created ?? "") > (b.created ?? "") }
+        let total: Int = entry.reduce(0) { $0 + Int($1.duration ?? 0) }
+        return Playlist(id: Playlist.recent, name: "Recently Added", songCount: entry.count, duration: total, entry: entry)
+    }
+
     func resolve(_ list: [Song]) -> [Song] { list.map { index[$0.id].map { songs[$0] } ?? $0 } }
     func song(_ id: String) -> Song? { index[id].map { songs[$0] } }
 
