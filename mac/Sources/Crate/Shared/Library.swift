@@ -1,5 +1,10 @@
 import Foundation
 import Observation
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 // Shared by Crate for Mac and Crate for iPhone (ios/ references this folder).
 
@@ -138,5 +143,52 @@ extension Library { static let shared = Library() }
             do { try await API.hubPost("/zones/\(id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id)/\(cmd)", body); await refresh() }
             catch { self.error = error.localizedDescription }
         }
+    }
+}
+
+// ---- Spotify: never plays inside Crate ----------------------------------------------------------------
+extension Zones {
+    /// On a speaker it plays there; on "This Mac"/"This iPhone" it plays through the Spotify app on this
+    /// device (opened if needed), and that becomes the selected zone so the player shows it.
+    func playSpotify(uris: [String] = [], from: Int = 0, context: String? = nil) async throws {
+        let body = Cmd(spotify: context != nil ? .init(context: context, offset: from) : .init(uris: Array(uris.dropFirst(from).prefix(500)), offset: 0))
+        if remote == nil {
+            Player.shared.pauseLocal()
+            var app = thisDeviceSpotify
+            if app == nil {
+                #if os(macOS)
+                NSWorkspace.shared.open(URL(string: "spotify:")!)
+                #else
+                await UIApplication.shared.open(URL(string: "spotify:")!)
+                #endif
+                for _ in 0..<20 where app == nil { try? await Task.sleep(for: .seconds(1)); await refresh(); app = thisDeviceSpotify }
+            }
+            guard let app else { throw APIError.server("Couldn't find the Spotify app on this device. Open Spotify once, then try again.") }
+            selected = app.id
+        }
+        try await API.hubPost("/zones/\(selected.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? selected)/play", body)
+        await refresh()
+    }
+
+    /// The Spotify Connect device that is this device's Spotify app ("Brian's MacBook Pro (2)" for "Brian's MacBook Pro").
+    var thisDeviceSpotify: Zone? {
+        #if os(macOS)
+        let (kind, name) = ("Computer", Host.current().localizedName ?? "")
+        #else
+        let (kind, name) = ("Smartphone", UIDevice.current.name)
+        #endif
+        let mine = zones.filter { $0.kind == "spotify" && $0.model == kind }
+        let host = name.lowercased()
+        return mine.first { !host.isEmpty && $0.name.lowercased().hasPrefix(host) } ?? (mine.count == 1 ? mine[0] : nil)
+    }
+}
+
+/// Recently played playlists, for the Dock menu and the iPhone's Home.
+struct Recent: Codable, Hashable { var spotify: Bool; var id: String; var name: String; var uri: String? }
+enum Recents {
+    static var all: [Recent] { (UserDefaults.standard.data(forKey: "recents")).flatMap { try? JSONDecoder().decode([Recent].self, from: $0) } ?? [] }
+    static func note(_ r: Recent) {
+        let list = [r] + all.filter { $0.id != r.id }
+        UserDefaults.standard.set(try? JSONEncoder().encode(Array(list.prefix(8))), forKey: "recents")
     }
 }

@@ -53,10 +53,13 @@ struct TrackRow: View {
 struct Tracks: View {
     let songs: [Song]
     var numbered = false
+    var recent: Recent? = nil
+    /// Swipe-to-delete for playlists you can edit; gets the row's index in `songs`.
+    var onRemove: ((Int) -> Void)? = nil
     var body: some View {
         let now = Now.id
         ForEach(Array(songs.enumerated()), id: \.offset) { i, s in
-            Button { Player.shared.play(songs, from: i) } label: {
+            Button { Player.shared.play(songs, from: i); if let r = recent { Recents.note(r) } } label: {
                 TrackRow(song: s, number: numbered ? (s.track ?? i + 1) : nil, playing: s.id == now)
             }
             .buttonStyle(.plain)
@@ -65,6 +68,7 @@ struct Tracks: View {
                 Button { Player.shared.playNext([s]) } label: { Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") }.tint(Color.amber)
             }
             .swipeActions(edge: .trailing) {
+                if let onRemove { Button(role: .destructive) { onRemove(i) } label: { Label("Remove", systemImage: "trash") } }
                 Button { Player.shared.enqueue([s]) } label: { Label("Add to Queue", systemImage: "text.line.last.and.arrowtriangle.forward") }.tint(Color.bg4)
             }
         }
@@ -77,6 +81,10 @@ struct SongMenu: View {
     var body: some View {
         Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { Player.shared.playNext([song]) }
         Button("Add to Queue", systemImage: "text.line.last.and.arrowtriangle.forward") { Player.shared.enqueue([song]) }
+        if song.bpm ?? 0 > 0, song.key != nil {
+            Button("Start Mix from Here", systemImage: "dial.medium") { Player.shared.mix(from: Library.shared.song(song.id) ?? song) }
+        }
+        Button("Add to Playlist…", systemImage: "music.note.list") { Router.shared.adding = [song] }
         Divider()
         if let a = song.albumId { Button("Go to Album", systemImage: "square.stack") { Router.shared.go(.album(a)) } }
         if let a = song.artistId { Button("Go to Artist", systemImage: "music.mic") { Router.shared.go(.artist(a)) } }
@@ -138,12 +146,21 @@ struct Header<Actions: View>: View {
 
 struct PlayActions: View {
     let songs: [Song]
+    var recent: Recent? = nil
     var body: some View {
-        Button { Player.shared.play(songs) } label: { pill("Play", "play.fill", fill: Color.amber, ink: Color.amberInk) }
-            .buttonStyle(.plain).disabled(songs.isEmpty)
-        Button { Player.shared.shuffle(songs) } label: { pill("Shuffle", "shuffle", fill: Color.white.opacity(0.09), ink: Color.text1) }
-            .buttonStyle(.plain).disabled(songs.isEmpty)
+        Button { Player.shared.play(songs); if let r = recent { Recents.note(r) } } label: { pill("Play", "play.fill", fill: Color.amber, ink: Color.amberInk) }
+            .buttonStyle(.borderless).disabled(songs.isEmpty)
+        Button { Player.shared.shuffle(songs); if let r = recent { Recents.note(r) } } label: { pill("Shuffle", "shuffle", fill: Color.white.opacity(0.09), ink: Color.text1) }
+            .buttonStyle(.borderless).disabled(songs.isEmpty)
         DownloadButton(songs: songs)
+        Menu {
+            Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { Player.shared.playNext(songs) }
+            Button("Add to Queue", systemImage: "text.line.last.and.arrowtriangle.forward") { Player.shared.enqueue(songs) }
+            Button("Add to Playlist…", systemImage: "music.note.list") { Router.shared.adding = songs }
+        } label: {
+            Image(systemName: "ellipsis").font(.title3.weight(.semibold)).frame(width: 40, height: 46).foregroundStyle(Color.text2)
+        }
+        .disabled(songs.isEmpty)
     }
     private func pill(_ t: String, _ icon: String, fill: Color, ink: Color) -> some View {
         Label(t, systemImage: icon).font(.body.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 12)
@@ -187,6 +204,7 @@ struct AlbumTile: View {
             }
         }
         .buttonStyle(.plain)
+        .contextMenu { AlbumMenu(album: album) }
     }
 }
 

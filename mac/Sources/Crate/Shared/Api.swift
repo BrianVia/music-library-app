@@ -175,6 +175,13 @@ struct Playlist: Codable, Identifiable, Hashable {
     var leaf: String { parts.last ?? name }
 }
 
+/// OpenSubsonic songLyrics: synced lines carry their start time in ms.
+struct Lyrics: Decodable {
+    struct Line: Decodable, Hashable { var start: Int?; var value: String }
+    var synced: Bool
+    var line: [Line]?
+}
+
 struct SearchResult: Decodable { var song: [Song]?; var album: [Album]?; var artist: [Artist]? }
 
 private struct Response: Decodable {
@@ -192,6 +199,8 @@ private struct Response: Decodable {
     var artistInfo2: ArtistInfo?
     var playlists: Playlists?
     var playlist: Playlist?
+    struct LyricsList: Decodable { var structuredLyrics: [Lyrics]? }
+    var lyricsList: LyricsList?
 }
 private struct Envelope: Decodable {
     let r: Response
@@ -235,16 +244,16 @@ enum API {
 
     static func logout() { SessionStore.delete(); session = nil }
 
-    static func url(_ endpoint: String, _ params: [String: String] = [:]) -> URL? {
+    static func url(_ endpoint: String, _ params: [String: String] = [:], _ more: [URLQueryItem] = []) -> URL? {
         guard let s = session else { return nil }
         var c = URLComponents(url: s.server.appending(path: "rest/\(endpoint)"), resolvingAgainstBaseURL: false)!
         let base = ["u": s.user, "t": s.token, "s": s.salt, "v": "1.16.1", "c": client, "f": "json"]
-        c.queryItems = base.merging(params) { $1 }.map { URLQueryItem(name: $0.key, value: $0.value) }
+        c.queryItems = base.merging(params) { $1 }.map { URLQueryItem(name: $0.key, value: $0.value) } + more
         return c.url
     }
 
-    private static func call(_ endpoint: String, _ params: [String: String] = [:]) async throws -> Response {
-        guard let u = url(endpoint, params) else { throw APIError.signedOut }
+    private static func call(_ endpoint: String, _ params: [String: String] = [:], _ more: [URLQueryItem] = []) async throws -> Response {
+        guard let u = url(endpoint, params, more) else { throw APIError.signedOut }
         let (data, _) = try await URLSession.shared.data(from: u)
         let r = try JSONDecoder().decode(Envelope.self, from: data).r
         if r.status != "ok" { throw APIError.server(r.error?.message ?? endpoint) }
@@ -287,6 +296,19 @@ enum API {
         try await call("search3", ["query": q, "songCount": "200", "albumCount": "30", "artistCount": "20"]).searchResult3 ?? SearchResult()
     }
     static func setRating(_ id: String, _ rating: Int) async throws { _ = try await call("setRating", ["id": id, "rating": String(rating)]) }
+    /// The server's lyrics (embedded tags or a .lrc next to the file), else LRCLIB's. Synced beats plain.
+    static func lyrics(_ song: Song) async -> Lyrics? {
+        let all = (try? await call("getLyricsBySongId", ["id": song.id]).lyricsList?.structuredLyrics) ?? []
+        if let l = all.first(where: { $0.synced && !($0.line ?? []).isEmpty }) ?? all.first(where: { !($0.line ?? []).isEmpty }) { return l }
+        return await LRCLib.lyrics(song)
+    }
+    static func createPlaylist(_ name: String, songs: [String]) async throws -> Playlist? {
+        try await call("createPlaylist", ["name": name], songs.map { URLQueryItem(name: "songId", value: $0) }).playlist
+    }
+    static func updatePlaylist(_ id: String, add: [String] = [], removeAt: [Int] = []) async throws {
+        _ = try await call("updatePlaylist", ["playlistId": id],
+                           add.map { URLQueryItem(name: "songIdToAdd", value: $0) } + removeAt.map { URLQueryItem(name: "songIndexToRemove", value: String($0)) })
+    }
     static func scrobble(_ id: String, submission: Bool) async throws { _ = try await call("scrobble", ["id": id, "submission": String(submission)]) }
 
     // ---- crate-hub (zones + Spotify): served by the web app's nginx on :4540 under /hub ----------
@@ -373,5 +395,73 @@ func filterSongs(_ songs: [Song], _ q: String) -> [Song] {
             if let m = t.wholeMatch(of: /rating:(\d)/) { return (s.userRating ?? 0) >= Int(m.1)! }
             return "\(s.title) \(s.artist ?? "") \(s.album ?? "") \(s.genre ?? "")".lowercased().contains(t)
         }
+    }
+}
+
+/// DJ-style runs: each next track sits in a compatible Camelot key and near the first track's tempo.
+enum Mix {
+    /// Same key, one step round the wheel, or the relative major/minor (8A ↔ 8B).
+    static func compatible(_ a: String, _ b: String) -> Bool {
+        guard let na = Int(a.dropLast()), let nb = Int(b.dropLast()) else { return false }
+        if a.last == b.last { return [0, 1, 11].contains(abs(na - nb)) }
+        return na == nb
+    }
+    /// From `seed`, up to `count` tracks within ±4% of the seed's BPM (so a mix doesn't drift), rated ones first.
+    static func from(_ seed: Song, in songs: [Song], count: Int = 60) -> [Song] {
+        guard let bpm = seed.bpm, bpm > 0, seed.key != nil else { return [seed] }
+        let pool = songs.filter { s in s.key != nil && s.bpm.map { abs(Double($0 - bpm)) <= Double(bpm) * 0.04 } == true }
+        var out = [seed], used: Set<String> = [seed.id]
+        while out.count < count, let k = out.last?.key {
+            let fits = pool.filter { !used.contains($0.id) && compatible(k, $0.key!) }
+            guard let next = fits.filter({ ($0.userRating ?? 0) >= 3 }).randomElement() ?? fits.randomElement() else { break }
+            out.append(next); used.insert(next.id)
+        }
+        return out
+    }
+    /// Runs in debug builds (CRATE_SELFTEST=1).
+    static func selfTest() {
+        precondition(compatible("8A", "8A") && compatible("8A", "9A") && compatible("8A", "7A") && compatible("12A", "1A") && compatible("8A", "8B"))
+        precondition(!compatible("8A", "9B") && !compatible("8A", "10A") && !compatible("1B", "11B"))
+        func song(_ id: String, _ key: String, _ bpm: Int) -> Song { Song(id: id, title: id, bpm: bpm, comment: key) }
+        let lib = [song("a", "8A", 128), song("b", "9A", 127), song("c", "3B", 128), song("d", "9A", 140), song("e", "10A", 126)]
+        let run = Mix.from(lib[0], in: lib, count: 10).map(\.id)
+        precondition(run == ["a", "b", "e"], "\(run)")   // c: wrong key, d: too fast
+    }
+}
+
+/// lrclib.net: free, keyless lyrics by title + artist. Only those two (and the length) leave the device.
+enum LRCLib {
+    private struct Hit: Decodable { var duration: Double?; var instrumental: Bool?; var syncedLyrics: String?; var plainLyrics: String? }
+    static func lyrics(_ song: Song) async -> Lyrics? {
+        // "Liam (Extended Mix) [Remastered]" -> "Liam"; "Eric Prydz, Pryda" -> "Eric Prydz"
+        let title = song.title.replacing(/\s*[\(\[][^\)\]]*[\)\]]/, with: "").trimmingCharacters(in: .whitespaces)
+        let artist = (song.artist ?? "").split(whereSeparator: { ",&".contains($0) }).first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+        var c = URLComponents(string: "https://lrclib.net/api/search")!
+        c.queryItems = [URLQueryItem(name: "track_name", value: title), URLQueryItem(name: "artist_name", value: artist)]
+        var req = URLRequest(url: c.url!, timeoutInterval: 10)
+        req.setValue("Crate/0.1", forHTTPHeaderField: "User-Agent")
+        guard !title.isEmpty, let (data, _) = try? await URLSession.shared.data(for: req),
+              let hits = try? JSONDecoder().decode([Hit].self, from: data) else { return nil }
+        let near = hits.filter { h in song.duration.map { abs((h.duration ?? 0) - Double($0)) < 6 } ?? true }
+        if near.first?.instrumental == true { return Lyrics(synced: false, line: [.init(start: nil, value: "Instrumental")]) }
+        if let lrc = (near + hits).lazy.compactMap(\.syncedLyrics).first(where: { !$0.isEmpty }) { return parse(lrc) }
+        if let plain = (near + hits).lazy.compactMap(\.plainLyrics).first(where: { !$0.isEmpty }) {
+            return Lyrics(synced: false, line: plain.split(separator: "\n", omittingEmptySubsequences: false).map { .init(start: nil, value: String($0)) })
+        }
+        return nil
+    }
+    /// "[01:23.45] words" (a line may carry several stamps) -> timed lines in order.
+    static func parse(_ lrc: String) -> Lyrics {
+        var out: [Lyrics.Line] = []
+        for raw in lrc.split(separator: "\n") {
+            let stamps = raw.matches(of: /\[(\d+):(\d+(?:\.\d+)?)\]/)
+            let text = String(raw.replacing(/\[[^\]]*\]/, with: "")).trimmingCharacters(in: .whitespaces)
+            for m in stamps { out.append(.init(start: Int((Double(m.1)! * 60 + Double(m.2)!) * 1000), value: text)) }
+        }
+        return Lyrics(synced: true, line: out.sorted { ($0.start ?? 0) < ($1.start ?? 0) })
+    }
+    static func selfTest() {
+        let l = parse("[ar:x]\n[00:01.50]one\n[00:10.00][01:00.00]two\n[00:05.00]")
+        precondition(l.line!.map(\.start) == [1500, 5000, 10000, 60000] && l.line!.map(\.value) == ["one", "", "two", "two"], "\(l.line!)")
     }
 }

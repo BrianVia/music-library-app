@@ -15,6 +15,8 @@ struct HomeView: View {
             }
             .padding(.top, 8)
             .listRowBackground(Color.clear).listRowSeparator(.hidden)
+            RecentsShelf()
+            Shelf(title: "Recently played", albums: shelves["recent"])
             Shelf(title: "On heavy rotation", albums: shelves["frequent"])
             Shelf(title: "Recently added", albums: shelves["newest"])
             Shelf(title: "Pulled from the crates", albums: shelves["random"])
@@ -38,7 +40,7 @@ struct HomeView: View {
         .task { await load() }
     }
     private func load(force: Bool = false) async {
-        for t in ["frequent", "newest", "random"] where force || shelves[t] == nil {
+        for t in ["recent", "frequent", "newest", "random"] where force || shelves[t] == nil {
             if let a = try? await API.albumList(t, size: 18) { shelves[t] = a }
         }
     }
@@ -60,6 +62,20 @@ struct LibraryView: View {
                 link(.downloads, "Downloaded", "arrow.down.circle", Downloads.shared.files.count)
             }
             .listRowBackground(Color.clear)
+            if Zones.shared.spotifyLinked {
+                Section("Spotify") {
+                    NavigationLink(value: Route.spotify("liked")) { Label("Liked Songs", systemImage: "heart.fill") }
+                    ForEach(Zones.shared.spotifyPlaylists) { p in
+                        NavigationLink(value: Route.spotify(p.id)) {
+                            HStack(spacing: 12) {
+                                Artwork(url: p.image.flatMap(URL.init(string:)), size: 120, corner: 4).frame(width: 40, height: 40)
+                                Text(p.name).lineLimit(1)
+                            }
+                        }
+                    }
+                }
+                .listRowBackground(Color.clear)
+            }
             Section("Settings") {
                 Toggle(isOn: $dataSaver) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -145,9 +161,11 @@ struct PlaylistView: View {
                 Header(cover: p.coverArt ?? songs.first?.coverArt, kicker: p.isSmart ? "Smart playlist" : "Playlist",
                        crumbs: p.parts.dropLast().joined(separator: " / ").nilIfEmpty, title: p.leaf,
                        meta: "\(songs.count) songs · \(fmtLong(songs.reduce(0) { $0 + ($1.duration ?? 0) }))") {
-                    PlayActions(songs: shown)
+                    PlayActions(songs: shown, recent: Recent(spotify: false, id: p.id, name: p.leaf))
                 }
-                Tracks(songs: shown)
+                // Removal goes by position in the full list, so it's off while filtering.
+                Tracks(songs: shown, recent: Recent(spotify: false, id: p.id, name: p.leaf),
+                       onRemove: p.isSmart || !filter.isEmpty ? nil : { i in remove(at: i) })
             }
         }
         .crateList()
@@ -162,6 +180,12 @@ struct PlaylistView: View {
     private func load() async {
         error = nil
         do { list = try await API.playlist(id) } catch { self.error = error.localizedDescription }
+    }
+    private func remove(at i: Int) {
+        list?.entry?.remove(at: i)
+        Task {
+            do { try await API.updatePlaylist(id, removeAt: [i]) } catch { self.error = error.localizedDescription; await load() }
+        }
     }
 }
 
@@ -442,7 +466,8 @@ struct SearchView: View {
         }
         .crateList()
         .navigationTitle("Search")
-        .searchable(text: $query, prompt: "Artists, albums, songs, bpm:, key:")
+        // Pinned at the top: iOS 27 stopped turning the search tab itself into a field.
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Artists, albums, songs, bpm:, key:")
         .task(id: query) {
             // The server knows words; bpm:/key:/rating: filters run on the phone.
             let words = query.split(separator: " ").filter { !$0.contains(":") }.joined(separator: " ")

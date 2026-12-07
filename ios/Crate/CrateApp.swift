@@ -2,7 +2,7 @@ import SwiftUI
 
 enum Route: Hashable {
     case albums, artists, songs, playlists, downloads
-    case folder(String), album(String), artist(String), playlist(String)
+    case folder(String), album(String), artist(String), playlist(String), spotify(String)
 }
 enum TabID: Hashable { case home, library, search }
 
@@ -14,6 +14,8 @@ enum TabID: Hashable { case home, library, search }
     var library: [Route] = []
     var search: [Route] = []
     var nowPlaying = false
+    /// Songs waiting for "Add to Playlist".
+    var adding: [Song]?
     func go(_ r: Route) {
         nowPlaying = false
         switch tab {
@@ -61,6 +63,9 @@ struct RootView: View {
         .tabBarMinimizeBehavior(.onScrollDown)
         .tabViewBottomAccessory { MiniPlayer() }
         .sheet(isPresented: $router.nowPlaying) { NowPlayingView() }
+        .sheet(isPresented: Binding(get: { router.adding != nil && !router.nowPlaying }, set: { if !$0 { router.adding = nil } })) {
+            AddToPlaylistView(songs: router.adding ?? [])
+        }
         .environment(lib)
         .task { if lib.songs.isEmpty { await lib.load() } }
         .task { await DevHooks.start() }
@@ -83,6 +88,7 @@ struct RootView: View {
         case .album(let id): AlbumView(id: id)
         case .artist(let id): ArtistView(id: id)
         case .playlist(let id): PlaylistView(id: id)
+        case .spotify(let id): SpotifyView(id: id)
         }
     }
 }
@@ -187,7 +193,7 @@ struct LoginView: View {
 // ---- dev hooks: let the build machine sign in, open a page and play (silently) in the Simulator ------
 // xcrun simctl launch with SIMCTL_CHILD_CRATE_SERVER / _USER / _PASS, and optionally
 // CRATE_TAB=library|search, CRATE_ROUTE=album:<id>|artist:<id>|playlist:<id>|albums|artists|songs|playlists|downloads,
-// CRATE_QUERY=<search>, CRATE_PLAY=1, CRATE_NOWPLAYING=1, CRATE_QUEUE=1.
+// CRATE_QUERY=<search>, CRATE_PLAY=1|mix, CRATE_NOWPLAYING=1, CRATE_SEEK_END=<seconds>, CRATE_SELFTEST=1.
 enum DevHooks {
     static let env = ProcessInfo.processInfo.environment
     @MainActor static func autoLogin(_ done: (Session) -> Void) async {
@@ -195,6 +201,7 @@ enum DevHooks {
         if let session = try? await API.login(server: url, user: u, password: p) { done(session) }
     }
     @MainActor static func start() async {
+        if env["CRATE_SELFTEST"] != nil { Mix.selfTest(); LRCLib.selfTest(); print("CRATE_SELFTEST ok") }
         let r = Router.shared
         if let t = env["CRATE_TAB"] { r.tab = t == "library" ? .library : t == "search" ? .search : .home }
         if let route = env["CRATE_ROUTE"] {
@@ -210,10 +217,16 @@ enum DevHooks {
         while Library.shared.songs.isEmpty { try? await Task.sleep(for: .milliseconds(300)) }
         if env["CRATE_PLAY"] != nil {
             Player.shared.mute()
-            let loved = Library.shared.songs.filter { ($0.userRating ?? 0) >= 5 && $0.bpm != nil }
-            Player.shared.play(loved.isEmpty ? Library.shared.songs : loved)
+            let loved = Library.shared.songs.filter { ($0.userRating ?? 0) >= 5 && $0.bpm != nil && $0.key != nil }
+            if env["CRATE_PLAY"] == "mix", let seed = loved.randomElement() { Player.shared.mix(from: seed) }
+            else { Player.shared.play(loved.isEmpty ? Library.shared.songs : loved) }
         }
         try? await Task.sleep(for: .seconds(1))
         if env["CRATE_NOWPLAYING"] != nil { r.nowPlaying = true }
+        // CRATE_SEEK_END=10: jump to 10 s before the end, to watch the gapless hand-off.
+        if let s = env["CRATE_SEEK_END"].flatMap(Double.init) {
+            try? await Task.sleep(for: .seconds(3))
+            Player.shared.seek(Player.shared.duration - s)
+        }
     }
 }

@@ -5,20 +5,35 @@ struct NowPlayingView: View {
     @State private var scrub: Double?
     @State private var vol: Double?
     @State private var queueOpen = false
+    @State private var lyricsOpen = false
+    @State private var adding: [Song]?
+    @State private var drag: CGFloat = 0
     private var player = Player.shared
 
     var body: some View {
         let n = Now()
         let s = n.song
         VStack(spacing: 0) {
-            Spacer(minLength: 12)
-            Artwork(id: s?.coverArt, url: s?.image.flatMap(URL.init(string:)), size: 1000, corner: 12)
-                .frame(maxWidth: 380)
-                .shadow(color: .black.opacity(0.55), radius: 30, y: 18)
-                .scaleEffect(n.playing ? 1 : 0.84)
-                .animation(.spring(duration: 0.5, bounce: 0.3), value: n.playing)
-                .padding(.horizontal, 6)
-            Spacer(minLength: 20)
+            if lyricsOpen, let s, n.isLibrary {
+                LyricsView(song: s, time: n.time).frame(maxHeight: .infinity).padding(.top, 20)
+            } else {
+                Spacer(minLength: 12)
+                // Swipe the cover for next / previous, like Apple Music.
+                Artwork(id: s?.coverArt, url: s?.image.flatMap(URL.init(string:)), size: 1000, corner: 12)
+                    .frame(maxWidth: 380)
+                    .shadow(color: .black.opacity(0.55), radius: 30, y: 18)
+                    .scaleEffect(n.playing ? 1 : 0.84)
+                    .offset(x: drag).rotationEffect(.degrees(Double(drag) / 40))
+                    .animation(.spring(duration: 0.5, bounce: 0.3), value: n.playing)
+                    .padding(.horizontal, 6)
+                    .gesture(DragGesture(minimumDistance: 20)
+                        .onChanged { drag = $0.translation.width }
+                        .onEnded { e in
+                            if e.translation.width < -90 { player.next() } else if e.translation.width > 90 { player.prev() }
+                            withAnimation(.spring(duration: 0.35)) { drag = 0 }
+                        })
+                Spacer(minLength: 20)
+            }
 
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -33,7 +48,18 @@ struct NowPlayingView: View {
                     Menu {
                         if let a = s.albumId { Button("Go to Album", systemImage: "square.stack") { Router.shared.go(.album(a)) } }
                         if let a = s.artistId { Button("Go to Artist", systemImage: "music.mic") { Router.shared.go(.artist(a)) } }
+                        Button("Add to Playlist…", systemImage: "music.note.list") { adding = [s] }
+                        if s.bpm ?? 0 > 0, s.key != nil {
+                            Button("Start Mix from Here", systemImage: "dial.medium") { player.mix(from: s) }
+                        }
                         DownloadMenuItem(songs: [s])
+                        if n.zone == nil {
+                            Menu("Sleep Timer", systemImage: "moon.zzz") {
+                                if player.sleepAt != nil || player.sleepAfterTrack { Button("Turn Off", role: .destructive) { player.sleep(minutes: nil) } }
+                                Button("End of Track") { player.sleep(minutes: 0) }
+                                ForEach([15, 30, 45, 60, 90], id: \.self) { m in Button("\(m) Minutes") { player.sleep(minutes: m) } }
+                            }
+                        }
                     } label: {
                         Image(systemName: "ellipsis").font(.title3.weight(.semibold)).frame(width: 40, height: 40)
                             .background(Circle().fill(Color.white.opacity(0.08)))
@@ -71,8 +97,8 @@ struct NowPlayingView: View {
             .padding(.top, 18)
 
             HStack {
-                transport(player.repeatMode == .one ? "repeat.1" : "repeat", 20, "Repeat") { player.cycleRepeat() }
-                    .foregroundStyle(n.zone == nil && player.repeatMode != .off ? Color.amber : Color.text3)
+                transport("shuffle", 20, player.shuffled ? "Shuffle on" : "Shuffle off") { player.toggleShuffle() }
+                    .foregroundStyle(n.zone == nil && player.shuffled ? Color.amber : Color.text3)
                     .disabled(n.zone != nil)
                 Spacer()
                 transport("backward.fill", 30, "Previous") { player.prev() }
@@ -82,13 +108,20 @@ struct NowPlayingView: View {
                 Spacer()
                 transport("forward.fill", 30, "Next") { player.next() }
                 Spacer()
-                transport("list.bullet", 20, "Up Next") { queueOpen = true }.foregroundStyle(Color.text3)
+                transport(player.repeatMode == .one ? "repeat.1" : "repeat", 20, "Repeat") { player.cycleRepeat() }
+                    .foregroundStyle(n.zone == nil && player.repeatMode != .off ? Color.amber : Color.text3)
+                    .disabled(n.zone != nil)
             }
             .foregroundStyle(Color.text1)
             .padding(.top, 10)
             .sensoryFeedback(.impact(weight: .medium), trigger: n.playing)
 
             if let q = n.quality { Chain(q: q).padding(.top, 14) }
+            if let t = player.sleepAt, n.zone == nil {
+                Label { Text(t, style: .timer) } icon: { Image(systemName: "moon.zzz.fill") }.font(.caption.monospacedDigit()).foregroundStyle(Color.amber).padding(.top, 6)
+            } else if player.sleepAfterTrack, n.zone == nil {
+                Label("Stops after this track", systemImage: "moon.zzz.fill").font(.caption).foregroundStyle(Color.amber).padding(.top, 6)
+            }
 
             if let z = n.zone {
                 HStack(spacing: 10) {
@@ -101,10 +134,13 @@ struct NowPlayingView: View {
                 .foregroundStyle(Color.text3).padding(.top, 14)
             }
 
-            HStack {
+            HStack(spacing: 4) {
                 ZonePicker()
                 Spacer()
+                transport("quote.bubble", 20, "Lyrics") { withAnimation(.spring(duration: 0.4)) { lyricsOpen.toggle() } }
+                    .foregroundStyle(lyricsOpen ? Color.amber : Color.text3).disabled(!n.isLibrary).frame(width: 44)
                 if n.zone == nil { RoutePicker().frame(width: 44, height: 44) }
+                transport("list.bullet", 20, "Up Next") { queueOpen = true }.foregroundStyle(Color.text3).frame(width: 44)
             }
             .padding(.top, 14)
         }
@@ -120,6 +156,9 @@ struct NowPlayingView: View {
         .task(id: s?.coverArt) { await Tint.load(s?.coverArt) }
         .presentationDragIndicator(.visible)
         .sheet(isPresented: $queueOpen) { QueueView().presentationDetents([.medium, .large]) }
+        .sheet(isPresented: Binding(get: { adding != nil }, set: { if !$0 { adding = nil } })) {
+            AddToPlaylistView(songs: adding ?? []).environment(Library.shared)
+        }
     }
 
     private func transport(_ icon: String, _ size: CGFloat, _ label: String, _ action: @escaping () -> Void) -> some View {

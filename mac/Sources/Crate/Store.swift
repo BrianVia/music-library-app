@@ -201,45 +201,6 @@ import os
     }
 }
 
-// ---- Spotify on this Mac ---------------------------------------------------------------------------
-extension Zones {
-    /// Spotify never plays inside Crate. On a speaker it plays there; on "This Mac" it plays through
-    /// the Spotify app on this Mac (opened if needed), and that becomes the selected zone so the bar shows it.
-    func playSpotify(uris: [String] = [], from: Int = 0, context: String? = nil) async throws {
-        let body = Cmd(spotify: context != nil ? .init(context: context, offset: from) : .init(uris: Array(uris.dropFirst(from).prefix(500)), offset: 0))
-        if remote == nil {
-            Player.shared.pauseLocal()
-            var app = thisMacSpotify
-            if app == nil {
-                NSWorkspace.shared.open(URL(string: "spotify:")!)
-                for _ in 0..<20 where app == nil { try? await Task.sleep(for: .seconds(1)); await refresh(); app = thisMacSpotify }
-            }
-            guard let app else { throw APIError.server("Couldn't find the Spotify app on this Mac. Open Spotify once, then try again.") }
-            selected = app.id
-        }
-        try await API.hubPost("/zones/\(selected.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? selected)/play", body)
-        await refresh()
-    }
-
-    /// The Spotify Connect device that is this Mac's Spotify app ("Brian's MacBook Pro (2)" for "Brian's MacBook Pro").
-    var thisMacSpotify: Zone? {
-        let mine = zones.filter { $0.kind == "spotify" && $0.model == "Computer" }
-        let host = (Host.current().localizedName ?? "").lowercased()
-        return mine.first { !host.isEmpty && $0.name.lowercased().hasPrefix(host) } ?? (mine.count == 1 ? mine[0] : nil)
-    }
-}
-
-
-/// Recently played playlists, for the Dock menu.
-struct Recent: Codable, Hashable { var spotify: Bool; var id: String; var name: String; var uri: String? }
-enum Recents {
-    static var all: [Recent] { (UserDefaults.standard.data(forKey: "recents")).flatMap { try? JSONDecoder().decode([Recent].self, from: $0) } ?? [] }
-    static func note(_ r: Recent) {
-        let list = [r] + all.filter { $0.id != r.id }
-        UserDefaults.standard.set(try? JSONEncoder().encode(Array(list.prefix(5))), forKey: "recents")
-    }
-}
-
 // ---- this Mac's audio outputs (CoreAudio) ----------------------------------------------------------
 struct AudioOut: Identifiable, Hashable {
     let id: String; let name: String; let transport: UInt32; let rate: Double

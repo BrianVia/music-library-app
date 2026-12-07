@@ -4,8 +4,9 @@ import Network
 import UIKit
 import os
 
-/// Plays on this iPhone (AVPlayer) or sends every command to the speaker crate-hub runs.
+/// Plays on this iPhone or sends every command to the speaker crate-hub runs.
 /// Same queue rules as the Mac player; the output side is AVAudioSession instead of CoreAudio.
+/// Gapless: an AVQueuePlayer always holds the current track plus the next one, already buffering.
 @MainActor @Observable final class Player {
     static let shared = Player()
     enum Repeat: String { case off, all, one }
@@ -15,15 +16,21 @@ import os
     private(set) var playing = false
     var time: Double = 0
     private(set) var duration: Double = 0
-    var repeatMode: Repeat = .off
+    var repeatMode: Repeat = .off { didSet { preloadNext() } }
+    /// On: the rest of the queue is in random order; off puts the original order back.
+    private(set) var shuffled = false
+    private var unshuffled: [Song]?
     var current: Song? { queue.indices.contains(index) ? queue[index] : nil }
     /// Where this iPhone's sound comes out right now (speaker, AirPods, AirPlay, car…).
     private(set) var route = AudioRoute.current()
     /// How the current track reaches the phone.
     private(set) var delivery = Delivery.original
     enum Delivery { case original, downloaded, smaller }
+    /// Sleep timer: pause at this time, or at the end of the current track.
+    private(set) var sleepAt: Date?
+    private(set) var sleepAfterTrack = false
 
-    private let av = AVPlayer()
+    private let av = AVQueuePlayer()
     private var counted = false
     private var timeObserver: Any?
     private var statusObserver: NSKeyValueObservation?
@@ -31,15 +38,13 @@ import os
 
     private init() {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
+        av.actionAtItemEnd = .advance
         timeObserver = av.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] t in
             MainActor.assumeIsolated { self?.tick(t.seconds) }
         }
         let nc = NotificationCenter.default
         nc.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] n in
-            MainActor.assumeIsolated {
-                guard let self, (n.object as? AVPlayerItem) === self.av.currentItem else { return }
-                self.next(auto: true)
-            }
+            MainActor.assumeIsolated { self?.ended(n.object as? AVPlayerItem) }
         }
         // A call or Siri pauses us; pick back up when iOS says it's fine to.
         nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
@@ -71,22 +76,45 @@ import os
         if let z = zones.remote, z.kind == "spotify" { zones.send("stop", to: z.id); zones.selected = "local" }
         // ponytail: a speaker gets the next 500 tracks from the one you picked; keeps the request small
         if zones.remote != nil { return zones.send("play", Cmd(songs: Array(songs.dropFirst(start).prefix(500)), start: 0)) }
+        shuffled = false; unshuffled = nil
+        Player.log.info("play \(songs.count) from \(start): \(songs.prefix(start + 4).dropFirst(start).map { "\($0.title) \($0.key ?? "-") \($0.bpm ?? 0)" }.joined(separator: " | "), privacy: .public)")
         queue = songs; load(start)
     }
-    func shuffle(_ songs: [Song]) { play(songs.shuffled()) }
+    func shuffle(_ songs: [Song]) {
+        play(songs.shuffled())
+        if zones.remote == nil { shuffled = true; unshuffled = songs }
+    }
+    /// A harmonic run from this track (compatible keys, same tempo), DJ-style.
+    func mix(from seed: Song) { play(Mix.from(seed, in: Library.shared.songs)) }
+    func toggleShuffle() {
+        guard zones.remote == nil, let cur = current else { return }
+        if shuffled, let original = unshuffled {
+            queue = original; index = original.firstIndex { $0.id == cur.id } ?? 0
+            shuffled = false; unshuffled = nil
+        } else {
+            unshuffled = queue
+            queue = [cur] + (queue[..<index] + queue[(index + 1)...]).shuffled(); index = 0
+            shuffled = true
+        }
+        preloadNext()
+    }
     func playNext(_ songs: [Song]) {
         if zones.remote != nil { return zones.send("add", Cmd(songs: songs, next: true)) }
         guard current != nil else { return play(songs) }
-        queue.insert(contentsOf: songs, at: index + 1)
+        queue.insert(contentsOf: songs, at: index + 1); unshuffled?.append(contentsOf: songs)
+        preloadNext()
     }
     func enqueue(_ songs: [Song]) {
         if zones.remote != nil { return zones.send("add", Cmd(songs: songs)) }
-        current == nil ? play(songs) : queue.append(contentsOf: songs)
+        guard current != nil else { return play(songs) }
+        queue.append(contentsOf: songs); unshuffled?.append(contentsOf: songs)
+        preloadNext()
     }
     func remove(at i: Int) {
         if zones.remote != nil { return zones.send("remove", Cmd(index: i)) }
         guard i != index, queue.indices.contains(i) else { return }
         queue.remove(at: i); if i < index { index -= 1 }
+        preloadNext()
     }
     /// Reorder Up Next (this iPhone only; the hub has no move command).
     func move(_ from: IndexSet, to: Int) {
@@ -95,6 +123,7 @@ import os
         marked.move(fromOffsets: from, toOffset: to)
         queue = marked.map(\.1)
         index = marked.firstIndex { $0.0 } ?? index
+        preloadNext()
     }
     func jump(_ i: Int) { zones.remote != nil ? zones.send("jump", Cmd(index: i)) : load(i) }
     func patch(_ id: String, _ change: (inout Song) -> Void) { for i in queue.indices where queue[i].id == id { change(&queue[i]) } }
@@ -108,12 +137,10 @@ import os
         if playing { av.pause() } else { activate(); av.play() }
         playing.toggle(); nowPlaying()
     }
-    func next(auto: Bool = false) {
-        if !auto, zones.remote != nil { return zones.send("next") }
-        if auto && repeatMode == .one { return load(index) }
-        if index + 1 < queue.count { return load(index + 1) }
-        if repeatMode == .all && !queue.isEmpty { return load(0) }
-        av.pause(); playing = false; nowPlaying()
+    func pauseLocal() { if playing { av.pause(); playing = false; nowPlaying() } }
+    func next() {
+        if zones.remote != nil { return zones.send("next") }
+        if let n = following(manual: true) { load(n) } else { av.pause(); playing = false; nowPlaying() }
     }
     func prev() {
         if zones.remote != nil { return zones.send("prev") }
@@ -122,12 +149,20 @@ import os
     }
     func seek(_ t: Double) {
         if zones.remote != nil { return zones.send("seek", Cmd(t: t)) }
+        // Scrubbing to the very end means "next"; seeking there instead races the gapless hand-off.
+        if duration > 0, t >= duration - 1 { return next() }
         time = t
-        av.seek(to: CMTime(seconds: t, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        // Seek the item, not the player: a player seek that lands after the hand-off would hit the next track.
+        av.currentItem?.seek(to: CMTime(seconds: t, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: nil)
         nowPlaying()
     }
     func cycleRepeat() { repeatMode = repeatMode == .off ? .all : repeatMode == .all ? .one : .off }
     func mute() { av.isMuted = true }   // dev hooks: play silently on the build machine
+
+    func sleep(minutes: Int?) {
+        sleepAfterTrack = minutes == 0
+        sleepAt = minutes.flatMap { $0 > 0 ? Date().addingTimeInterval(Double($0) * 60) : nil }
+    }
 
     /// What this iPhone is doing to the current track, Roon-style.
     var quality: Quality? {
@@ -148,18 +183,59 @@ import os
 
     private func activate() { try? AVAudioSession.sharedInstance().setActive(true) }
 
+    /// The index that plays after the current one. A press of Next skips past repeat-one.
+    private func following(manual: Bool = false) -> Int? {
+        if !manual && repeatMode == .one { return index }
+        if index + 1 < queue.count { return index + 1 }
+        return repeatMode == .all && !queue.isEmpty ? 0 : nil
+    }
+
+    private func item(_ i: Int) -> AVPlayerItem? { source(queue[i]).map { AVPlayerItem(url: $0.0) } }
+
     private func load(_ i: Int, at start: Double = 0, autoplay: Bool = true) {
-        guard queue.indices.contains(i), case let (url, how)? = source(queue[i]) else { return }
-        index = i; counted = false; time = start; delivery = how
-        duration = Double(queue[i].duration ?? 0)
-        av.replaceCurrentItem(with: AVPlayerItem(url: url))
+        guard queue.indices.contains(i), let it = item(i) else { return }
+        av.removeAllItems(); av.insert(it, after: nil)
         if start > 0 { av.seek(to: CMTime(seconds: start, preferredTimescale: 600)) }
-        if autoplay {
-            activate(); av.play(); playing = true
-            let id = queue[i].id
-            Task { try? await API.scrobble(id, submission: false) }
-        }
+        became(i, start: start)
+        if autoplay { activate(); av.play(); playing = true; scrobbleNow() } else { playing = false }
+        preloadNext()
+    }
+
+    /// Keep exactly one track queued behind the current one so it starts without a gap.
+    private func preloadNext() {
+        guard av.currentItem != nil else { return }
+        for it in av.items().dropFirst() { av.remove(it) }
+        if let n = following(), let it = item(n) { av.insert(it, after: av.currentItem) }
+    }
+
+    /// AVQueuePlayer has already moved on to the preloaded track; catch our state up.
+    private func ended(_ finished: AVPlayerItem?) {
+        guard let finished, current != nil else { return }
+        // The end notice can land before the queue advances. Wait a beat so we never tear out the
+        // buffered next track (that left the new song "playing" at 0:00).
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.advanced(past: finished) } }
+    }
+    private func advanced(past finished: AVPlayerItem) {
+        if av.currentItem === finished { av.advanceToNextItem() }
+        guard let n = following() else { playing = false; av.removeAllItems(); return nowPlaying() }
+        became(n, start: 0)
+        if av.currentItem == nil, let it = item(n) { av.insert(it, after: nil) }   // nothing was preloaded
+        if sleepAfterTrack { sleepAfterTrack = false; av.pause(); playing = false }
+        else { av.play(); scrobbleNow() }
+        // Only top up the track after this one; the current one is already buffered and playing.
+        if av.items().count < 2, let m = following(), let it = item(m) { av.insert(it, after: av.currentItem) }
+    }
+
+    private func became(_ i: Int, start: Double) {
+        Player.log.info("track \(i): \(self.queue[i].title, privacy: .public)")
+        index = i; counted = false; time = start
+        delivery = source(queue[i])?.1 ?? .original
+        duration = Double(queue[i].duration ?? 0)
         nowPlaying(artwork: true)
+    }
+    private func scrobbleNow() {
+        guard let id = current?.id else { return }
+        Task { try? await API.scrobble(id, submission: false) }
     }
 
     /// The downloaded file if there is one; else the untouched original, or a smaller MP3 on cellular with data saver on.
@@ -171,6 +247,7 @@ import os
 
     /// "Now playing" on start; a counted play after half the track or 4 minutes, like Last.fm.
     private func tick(_ t: Double) {
+        if let s = sleepAt, Date() >= s { sleepAt = nil; pauseLocal() }
         guard t.isFinite, av.currentItem != nil else { return }
         time = t
         if let d = av.currentItem?.duration.seconds, d.isFinite, d > 0 { duration = d }
