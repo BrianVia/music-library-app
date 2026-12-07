@@ -1,35 +1,5 @@
 import SwiftUI
 
-// ---- shared bits --------------------------------------------------------------------------------
-struct Stars: View {
-    let song: Song
-    @State private var hover = 0
-    var body: some View {
-        let value = song.userRating ?? 0
-        HStack(spacing: 1) {
-            ForEach(1...5, id: \.self) { n in
-                Image(systemName: "star.fill").font(.system(size: 10))
-                    .foregroundStyle(n <= (hover > 0 ? hover : value) ? Color.star : Color.text3.opacity(0.3))
-                    .onHover { hover = $0 ? n : 0 }
-                    .onTapGesture { Library.shared.rate(song, n) }
-            }
-        }
-        .accessibilityElement().accessibilityLabel("Rating").accessibilityValue("\(value) of 5")
-        .accessibilityAdjustableAction { d in Library.shared.rate(song, max(1, min(5, value + (d == .increment ? 1 : -1)))) }
-    }
-}
-
-struct KeyChip: View {
-    let key: String?
-    var body: some View {
-        if let k = key {
-            Text(k).font(.system(size: 10.5, weight: .bold).monospacedDigit())
-                .foregroundStyle(Color.key(k)).padding(.horizontal, 5).padding(.vertical, 1)
-                .background(RoundedRectangle(cornerRadius: 4).fill(Color.key(k).opacity(0.17)))
-        }
-    }
-}
-
 struct Hero<Actions: View>: View {
     var cover: String?
     var image: String? = nil

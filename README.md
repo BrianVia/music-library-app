@@ -10,8 +10,9 @@ Brian's music library, served by Navidrome, with MediaMonkey 5 history carried o
 - **Clients:**
   - **Crate web** (`web/`): `http://via-server:4540`, the `crate` nginx service in `~/docker/docker-compose.yml`. Rebuild: `cd web && pnpm build` (the container serves `web/dist` live).
   - **Crate for Mac** (`mac/`): SwiftUI, built with Command Line Tools only (no Xcode) on the Mac mini: `rsync` `mac/` over, then `./build.sh --install`. Uses SDK 26.x because SDK 27 makes `@State` an Xcode-only macro.
+  - **Crate for iPhone** (`ios/`): SwiftUI, iOS 26+. Needs full Xcode (the work MacBook has it; the Mac mini doesn't). Open `ios/Crate.xcodeproj`, pick your team under Signing, plug in the iPhone, Run. Shares `mac/Sources/Crate/Shared/` (API, library, theme) with the Mac app. Background play, lock screen + AirPods controls, AirPlay, crate-hub speakers, offline downloads, data saver on cellular. Simulator dev hooks (auto sign-in, open a page, play muted) are listed in `ios/Crate/CrateApp.swift`.
   - **crate-hub** (`hub/hub.py`): the `crate-hub` service (host network, port 4541, reached through the web app at `:4540/hub`). Runs the Google Cast speakers (each its own queue, streams from `http://192.168.4.100:4533`) and the Spotify account. Spotify token: `~/docker/crate-hub/spotify.json` (client `1ecf8588…`, redirect `http://127.0.0.1:8888/callback`). Self-check: `python3 hub/hub.py selftest`. Rebuild: `docker compose up -d --build crate-hub`.
-  - Any other Subsonic app works too (iPhone: play:Sub, Substreamer).
+  - Any other Subsonic app works too (play:Sub, Substreamer).
 - **Design:** `.impeccable.md`. Both clients share the palette and layout.
 
 ## MediaMonkey migration
