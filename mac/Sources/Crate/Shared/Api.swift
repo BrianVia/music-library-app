@@ -159,7 +159,7 @@ struct Artist: Decodable, Identifiable, Hashable {
 
 struct ArtistInfo: Decodable { var biography: String?; var largeImageUrl: String? }
 
-struct Playlist: Decodable, Identifiable, Hashable {
+struct Playlist: Codable, Identifiable, Hashable {
     let id: String
     var name: String
     var songCount: Int?
@@ -227,12 +227,18 @@ enum API {
         return s
     }
 
+    #if os(iOS)
+    static let client = "crate-ios"
+    #else
+    static let client = "crate-mac"
+    #endif
+
     static func logout() { SessionStore.delete(); session = nil }
 
     static func url(_ endpoint: String, _ params: [String: String] = [:]) -> URL? {
         guard let s = session else { return nil }
         var c = URLComponents(url: s.server.appending(path: "rest/\(endpoint)"), resolvingAgainstBaseURL: false)!
-        let base = ["u": s.user, "t": s.token, "s": s.salt, "v": "1.16.1", "c": "crate-mac", "f": "json"]
+        let base = ["u": s.user, "t": s.token, "s": s.salt, "v": "1.16.1", "c": client, "f": "json"]
         c.queryItems = base.merging(params) { $1 }.map { URLQueryItem(name: $0.key, value: $0.value) }
         return c.url
     }
